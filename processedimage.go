@@ -180,6 +180,14 @@ func (p *ProcessedImage) CreatedTime() time.Time {
 	return p.Original.CreatedTime()
 }
 
+func (p *ProcessedImage) PTS() time.Duration {
+	return p.Original.PTS()
+}
+
+func (p *ProcessedImage) HasPTS() bool {
+	return p.Original.HasPTS()
+}
+
 func (p *ProcessedImage) HasMotion() bool {
 	return len(p.Motions) > 0
 }

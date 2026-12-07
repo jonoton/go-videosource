@@ -10,11 +10,17 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
+const topicReaderAudio = "topic-reader-audio"
+
 // VideoReader reads a VideoSource
 type VideoReader struct {
 	videoSource   VideoSource
 	sourceStats   VideoStats
 	outputStats   VideoStats
+	audioPubsub   pubsubmutex.PubSub
+	audioMu       sync.RWMutex
+	hasAudio      bool
+	audioFormat   AudioFormat
 	done          chan bool
 	cancel        chan bool
 	cancelOnce    sync.Once
@@ -34,6 +40,7 @@ func NewVideoReader(videoSource VideoSource, maxSourceFps int, maxOutputFps int)
 		videoSource:   videoSource,
 		sourceStats:   *NewVideoStats(),
 		outputStats:   *NewVideoStats(),
+		audioPubsub:   *pubsubmutex.NewPubSub(),
 		done:          make(chan bool),
 		cancel:        make(chan bool),
 		MaxSourceFps:  maxSourceFps,
@@ -42,6 +49,7 @@ func NewVideoReader(videoSource VideoSource, maxSourceFps int, maxOutputFps int)
 		Speed:         1.0,
 		DropTimeoutMs: 250,
 	}
+	pubsubmutex.RegisterTopic[AudioChunk](&v.audioPubsub, topicReaderAudio, pubsubmutex.TopicConfig{AllowDropping: true})
 	return v
 }
 
@@ -60,6 +68,32 @@ func (v *VideoReader) SetSpeed(speed float64) {
 	v.Speed = speed
 }
 
+// HasAudio reports whether the initialized source provides an audio stream.
+func (v *VideoReader) HasAudio() bool {
+	v.audioMu.RLock()
+	defer v.audioMu.RUnlock()
+	return v.hasAudio
+}
+
+// AudioFormat returns the normalized PCM audio format when HasAudio is true.
+func (v *VideoReader) AudioFormat() AudioFormat {
+	v.audioMu.RLock()
+	defer v.audioMu.RUnlock()
+	return v.audioFormat
+}
+
+// SubscribeAudio subscribes to decoded AudioChunks emitted by the source.
+func (v *VideoReader) SubscribeAudio(bufferSize int) (result *pubsubmutex.Subscriber[AudioChunk]) {
+	if bufferSize <= 0 {
+		bufferSize = 64
+	}
+	r, err := pubsubmutex.Subscribe[AudioChunk](&v.audioPubsub, topicReaderAudio, v.audioPubsub.GetUniqueSubscriberID(), bufferSize)
+	if err == nil && r != nil {
+		result = r
+	}
+	return
+}
+
 func (v *VideoReader) getTickMs(fps int) time.Duration {
 	tickMs := 5
 	if fps > 0 {
@@ -75,8 +109,21 @@ func (v *VideoReader) getTickMs(fps int) time.Duration {
 func (v *VideoReader) Start() <-chan Image {
 	images := make(chan Image)
 	go func() {
+		if avSrc, ok := v.videoSource.(AudioVideoSource); ok {
+			avSrc.SetAudioHandler(func(chunk AudioChunk) {
+				pubsubmutex.Publish(&v.audioPubsub, pubsubmutex.Message[AudioChunk]{
+					Topic: topicReaderAudio,
+					Data:  chunk,
+				})
+			})
+		}
 		if !v.videoSource.Initialize() {
 			log.Warnln("VideoReader could not initialize", v.videoSource.GetName())
+		} else if avSrc, ok := v.videoSource.(AudioVideoSource); ok {
+			v.audioMu.Lock()
+			v.hasAudio = avSrc.HasAudio()
+			v.audioFormat = avSrc.AudioFormat()
+			v.audioMu.Unlock()
 		}
 		inFps := v.MaxSourceFps
 		outFps := v.MaxOutputFps
@@ -153,6 +200,11 @@ func (v *VideoReader) Start() <-chan Image {
 		}
 
 		v.videoSource.Cleanup()
+		v.audioMu.Lock()
+		v.hasAudio = false
+		v.audioFormat = AudioFormat{}
+		v.audioMu.Unlock()
+		v.audioPubsub.Close()
 		v.outputStats.Close()
 		v.sourceStats.Close()
 		close(images)

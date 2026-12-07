@@ -5,6 +5,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	log "github.com/sirupsen/logrus"
 
@@ -21,6 +22,19 @@ type IPCamSource struct {
 	captureOptions      string
 	consecutiveFailures int
 	maxFailureTolerance int
+
+	audioEnabled bool
+	hasAudio     bool
+	audioFormat  AudioFormat
+	audioHandler func(AudioChunk)
+
+	av          *avReader
+	demuxStop   chan struct{}
+	demuxDone   chan struct{}
+	frameNotify chan struct{}
+	latestMu    sync.Mutex
+	latestImg   *Image
+	demuxEOF    bool
 }
 
 // NewIPCamSource creates a new IPCamSource
@@ -54,6 +68,41 @@ func (i *IPCamSource) SetMaxFailureTolerance(tolerance int) {
 	i.maxFailureTolerance = tolerance
 }
 
+// SetAudioEnabled enables or disables single-connection libav audio/video demuxing.
+func (i *IPCamSource) SetAudioEnabled(enabled bool) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.audioEnabled = enabled
+}
+
+// IsAudioEnabled reports whether audio capture is requested for this source.
+func (i *IPCamSource) IsAudioEnabled() bool {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.audioEnabled
+}
+
+// HasAudio reports whether the connected camera stream provides an audio track.
+func (i *IPCamSource) HasAudio() bool {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.hasAudio
+}
+
+// AudioFormat returns the normalized PCM format of the camera's audio stream.
+func (i *IPCamSource) AudioFormat() AudioFormat {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.audioFormat
+}
+
+// SetAudioHandler registers a callback invoked for each decoded AudioChunk.
+func (i *IPCamSource) SetAudioHandler(handler func(AudioChunk)) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.audioHandler = handler
+}
+
 // Initialize implements interface
 func (i *IPCamSource) Initialize() (ok bool) {
 	i.mu.Lock()
@@ -71,7 +120,56 @@ func (i *IPCamSource) Initialize() (ok bool) {
 	timeoutMs := i.captureTimeoutMs
 	captureOpts := i.captureOptions
 	url := i.url
+	audioEnabled := i.audioEnabled
+	maxTol := i.maxFailureTolerance
+	if maxTol <= 0 {
+		maxTol = 10
+	}
 	i.mu.Unlock()
+
+	if audioEnabled {
+		effectiveOpts := captureOpts
+		if effectiveOpts == "" {
+			ffmpegCaptureMu.Lock()
+			if envOpts, okEnv := os.LookupEnv("OPENCV_FFMPEG_CAPTURE_OPTIONS"); okEnv && envOpts != "" {
+				effectiveOpts = envOpts
+			}
+			ffmpegCaptureMu.Unlock()
+		}
+		reader, err := openAVReader(url, effectiveOpts, timeoutMs, true)
+		i.mu.Lock()
+		defer i.mu.Unlock()
+		if err != nil {
+			i.status = Disconnected
+			i.hasAudio = false
+			i.audioFormat = AudioFormat{}
+			log.Warnf("Could not open AV capture url %s: %v", url, err)
+			return
+		}
+		i.av = reader
+		i.hasAudio = reader.HasAudio()
+		i.audioFormat = reader.AudioFormat()
+		i.consecutiveFailures = 0
+		i.status = Connected
+
+		i.latestMu.Lock()
+		if i.latestImg != nil {
+			i.latestImg.Cleanup()
+			i.latestImg = nil
+		}
+		i.demuxEOF = false
+		i.latestMu.Unlock()
+
+		stopCh := make(chan struct{})
+		doneCh := make(chan struct{})
+		notifyCh := make(chan struct{}, 1)
+		i.demuxStop = stopCh
+		i.demuxDone = doneCh
+		i.frameNotify = notifyCh
+		go i.runAVDemux(reader, maxTol, stopCh, doneCh, notifyCh)
+		ok = true
+		return
+	}
 
 	ffmpegCaptureMu.Lock()
 	origEnv, hadEnv := os.LookupEnv("OPENCV_FFMPEG_CAPTURE_OPTIONS")
@@ -113,23 +211,162 @@ func (i *IPCamSource) Initialize() (ok bool) {
 	return
 }
 
+func notifyFrameAvailable(ch chan struct{}) {
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+func (i *IPCamSource) runAVDemux(reader *avReader, maxTol int, stopCh <-chan struct{}, doneCh chan<- struct{}, notifyCh chan struct{}) {
+	defer func() {
+		notifyFrameAvailable(notifyCh)
+		close(doneCh)
+	}()
+	failures := 0
+	for {
+		select {
+		case <-stopCh:
+			return
+		default:
+		}
+		evType, img, chunk := reader.ReadEvent()
+		switch evType {
+		case avEventVideo:
+			failures = 0
+			if img.IsFilled() {
+				imgCopy := img
+				i.latestMu.Lock()
+				if i.latestImg != nil {
+					i.latestImg.Cleanup()
+				}
+				i.latestImg = &imgCopy
+				i.latestMu.Unlock()
+				notifyFrameAvailable(notifyCh)
+			} else {
+				img.Cleanup()
+			}
+		case avEventAudio:
+			failures = 0
+			i.mu.Lock()
+			handler := i.audioHandler
+			i.mu.Unlock()
+			if handler != nil {
+				handler(chunk)
+			}
+		case avEventEOF:
+			i.latestMu.Lock()
+			i.demuxEOF = true
+			i.latestMu.Unlock()
+			return
+		case avEventError:
+			failures++
+			if failures >= maxTol {
+				i.latestMu.Lock()
+				i.demuxEOF = true
+				i.latestMu.Unlock()
+				return
+			}
+		}
+	}
+}
+
 // Cleanup implements interface
 func (i *IPCamSource) Cleanup() {
 	i.mu.Lock()
-	defer i.mu.Unlock()
+	av := i.av
+	stopCh := i.demuxStop
+	doneCh := i.demuxDone
+	i.av = nil
+	i.demuxStop = nil
+	i.demuxDone = nil
+	i.frameNotify = nil
 	if i.gocvVideoCapture != nil {
 		i.gocvVideoCapture.Close()
 		i.gocvVideoCapture = nil
 	}
+	i.hasAudio = false
+	i.audioFormat = AudioFormat{}
 	i.status = Disconnected
+	i.mu.Unlock()
+
+	if stopCh != nil {
+		close(stopCh)
+	}
+	if av != nil {
+		av.Abort()
+	}
+	if doneCh != nil {
+		<-doneCh
+	}
+	if av != nil {
+		av.Close()
+	}
+	i.latestMu.Lock()
+	if i.latestImg != nil {
+		i.latestImg.Cleanup()
+		i.latestImg = nil
+	}
+	i.demuxEOF = false
+	i.latestMu.Unlock()
 }
 
 // ReadImage implements interface
 func (i *IPCamSource) ReadImage() (done bool, image Image) {
 	i.mu.Lock()
+	if i.status != Connected {
+		i.mu.Unlock()
+		done = true
+		return
+	}
+	if i.av != nil {
+		stopCh := i.demuxStop
+		notifyCh := i.frameNotify
+		i.mu.Unlock()
+
+		popLatest := func() (eof bool, img Image, ok bool) {
+			i.latestMu.Lock()
+			if i.latestImg != nil {
+				img = *i.latestImg
+				i.latestImg = nil
+				i.latestMu.Unlock()
+				return false, img, true
+			}
+			eof = i.demuxEOF
+			i.latestMu.Unlock()
+			if eof {
+				i.mu.Lock()
+				i.status = Disconnected
+				i.mu.Unlock()
+				return true, Image{}, true
+			}
+			return false, Image{}, false
+		}
+
+		if eof, img, ok := popLatest(); ok {
+			return eof, img
+		}
+
+		timer := time.NewTimer(250 * time.Millisecond)
+		defer timer.Stop()
+
+		select {
+		case <-stopCh:
+			return true, Image{}
+		case <-notifyCh:
+			eof, img, _ := popLatest()
+			return eof, img
+		case <-timer.C:
+			eof, img, _ := popLatest()
+			return eof, img
+		}
+	}
 	defer i.mu.Unlock()
 
-	if i.status != Connected || i.gocvVideoCapture == nil {
+	if i.gocvVideoCapture == nil {
 		done = true
 		return
 	}

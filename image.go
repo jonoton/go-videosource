@@ -12,6 +12,8 @@ import (
 type Image struct {
 	SharedMat   *sharedmat.SharedMat
 	createdTime time.Time
+	pts         time.Duration
+	hasPTS      bool
 }
 
 // NewImage creates a new Image
@@ -25,6 +27,22 @@ func NewImage(mat gocv.Mat) *Image {
 
 func (i *Image) CreatedTime() time.Time {
 	return i.createdTime
+}
+
+// PTS returns the stream presentation timestamp of this image when available.
+func (i *Image) PTS() time.Duration {
+	return i.pts
+}
+
+// HasPTS reports whether this image carries a valid demuxer presentation timestamp.
+func (i *Image) HasPTS() bool {
+	return i.hasPTS
+}
+
+// SetPTS sets the stream presentation timestamp of this image.
+func (i *Image) SetPTS(pts time.Duration) {
+	i.pts = pts
+	i.hasPTS = true
 }
 
 // IsFilled checks the underlying image not empty
@@ -69,6 +87,8 @@ func (i *Image) Width() int {
 func (i *Image) Ref() *Image {
 	copy := &Image{
 		createdTime: i.createdTime,
+		pts:         i.pts,
+		hasPTS:      i.hasPTS,
 	}
 	if i.SharedMat != nil {
 		copy.SharedMat = i.SharedMat.Ref()
@@ -80,6 +100,8 @@ func (i *Image) Ref() *Image {
 func (i *Image) Clone() *Image {
 	clone := &Image{
 		createdTime: i.createdTime,
+		pts:         i.pts,
+		hasPTS:      i.hasPTS,
 	}
 	if i.SharedMat != nil {
 		clone.SharedMat = i.SharedMat.Clone()
@@ -108,6 +130,9 @@ func (i *Image) GetRegion(rect image.Rectangle) (region Image) {
 	if !corrRect.Empty() && sharedmat.Filled(&i.SharedMat.Mat) {
 		matRegion := i.SharedMat.Mat.Region(corrRect)
 		region = *NewImage(matRegion.Clone())
+		region.createdTime = i.createdTime
+		region.pts = i.pts
+		region.hasPTS = i.hasPTS
 		matRegion.Close()
 	}
 	return
@@ -131,6 +156,8 @@ func (i *Image) ChangeQuality(percent int) Image {
 			if err == nil {
 				updatedImage = *NewImage(newMat)
 				updatedImage.createdTime = i.createdTime
+				updatedImage.pts = i.pts
+				updatedImage.hasPTS = i.hasPTS
 			}
 		}
 		encoded.Close()
@@ -180,6 +207,8 @@ func (i *Image) ScaleToWidth(width int) Image {
 		gocv.Resize(i.SharedMat.Mat, &dstMat, image.Point{}, scaleWidth, scaleWidth, interpolationFlags)
 		scaled = *NewImage(dstMat)
 		scaled.createdTime = i.createdTime
+		scaled.pts = i.pts
+		scaled.hasPTS = i.hasPTS
 	} else {
 		dstMat.Close()
 		scaled = *NewImage(gocv.NewMat())
@@ -225,6 +254,8 @@ func (i *Image) ScaleToFit(maxDimension int) Image {
 		gocv.Resize(i.SharedMat.Mat, &dstMat, image.Point{}, scale, scale, interpolationFlags)
 		scaled = *NewImage(dstMat)
 		scaled.createdTime = i.createdTime
+		scaled.pts = i.pts
+		scaled.hasPTS = i.hasPTS
 	} else {
 		dstMat.Close()
 		scaled = *NewImage(gocv.NewMat())
@@ -232,7 +263,6 @@ func (i *Image) ScaleToFit(maxDimension int) Image {
 	i.SharedMat.Guard.RUnlock()
 	return scaled
 }
-
 
 // ImageByCreatedTime sorting ascending order
 type ImageByCreatedTime []Image

@@ -19,6 +19,7 @@ import (
 )
 
 const topicWriterImages = "topic-writer-images"
+const topicWriterAudio = "topic-writer-audio"
 
 // SaveImage will save an Image
 func SaveImage(img Image, t time.Time, saveDirectory string, jpegQuality int, name string, title string, percentage string) (savePath string) {
@@ -58,39 +59,64 @@ const (
 	ActivityFace   = 3
 )
 
-// VideoWriter writes Images
+type sequencedAudioChunk struct {
+	seq   uint64
+	chunk AudioChunk
+}
+
+// VideoWriter writes Images (and optional PTS-synchronized AudioChunks)
 type VideoWriter struct {
-	stateMu          sync.RWMutex
-	record           bool
-	recording        bool
-	startTime        time.Time
-	name             string
-	saveDirectory    string
-	codec            string
-	fileType         string
-	maxSec           int
-	outFps           int
-	maxPreSec        int
-	bufferSeconds    int
-	pubsub           pubsubmutex.PubSub
-	preWriteBuffer   ringbuffer.RingBuffer[*Image]
-	writeBuffer      temporalbuffer.Buffer[*Image]
-	previewImg       *Image
-	writerFull       *gocv.VideoWriter
-	writerPortable   *gocv.VideoWriter
-	activitySec      int
-	lastActivityTime time.Time
-	secTick          *time.Ticker
-	recordChan       chan bool
-	done             chan bool
-	cancel           chan bool
-	cancelOnce       sync.Once
-	videoStats       *VideoStats
-	savePreview      bool
-	savePortable     bool
-	saveFull         bool
-	activityType     int
-	PortableWidth    int
+	stateMu             sync.RWMutex
+	record              bool
+	recording           bool
+	startTime           time.Time
+	name                string
+	saveDirectory       string
+	codec               string
+	fileType            string
+	maxSec              int
+	outFps              int
+	maxPreSec           int
+	bufferSeconds       int
+	pubsub              pubsubmutex.PubSub
+	preWriteBuffer      ringbuffer.RingBuffer[*Image]
+	writeBuffer         temporalbuffer.Buffer[*Image]
+	previewImg          *Image
+	writerFull          *gocv.VideoWriter
+	writerPortable      *gocv.VideoWriter
+	avWriterFull        *avWriter
+	avWriterPortable    *avWriter
+	audioFormat         AudioFormat
+	audioPreBuffer      []sequencedAudioChunk
+	audioNextSeq        uint64
+	audioRetention      time.Duration
+	clipBasePTS         time.Duration
+	clipHasPTS          bool
+	clipBaseTime        time.Time
+	clipLastVideoPTS    time.Duration
+	clipAudioNextSeq    uint64
+	clipAudioStarted    bool
+	clipAudioStartPTS   time.Duration
+	clipAudioLastEndPTS time.Duration
+	clipAudioHasEnd     bool
+	clipAudioFormat     AudioFormat
+	clipAudioMismatch   bool
+	lastClipAudioEndPTS time.Duration
+	hasLastClipAudioEnd bool
+	closeWg             sync.WaitGroup
+	activitySec         int
+	lastActivityTime    time.Time
+	secTick             *time.Ticker
+	recordChan          chan bool
+	done                chan bool
+	cancel              chan bool
+	cancelOnce          sync.Once
+	videoStats          *VideoStats
+	savePreview         bool
+	savePortable        bool
+	saveFull            bool
+	activityType        int
+	PortableWidth       int
 }
 
 // NewVideoWriter creates a new VideoWriter
@@ -109,6 +135,11 @@ func NewVideoWriter(name string, saveDirectory string, codec string, fileType st
 		writeBufferSize = 0
 	}
 	writeBufferSize += preWriteBufferSize
+
+	retentionSec := maxPreSec + bufferSeconds + 10
+	if retentionSec < 15 {
+		retentionSec = 15
+	}
 
 	v := &VideoWriter{
 		record:         false,
@@ -131,6 +162,7 @@ func NewVideoWriter(name string, saveDirectory string, codec string, fileType st
 		previewImg:       nil,
 		writerFull:       nil,
 		writerPortable:   nil,
+		audioRetention:   time.Duration(retentionSec) * time.Second,
 		activitySec:      timeoutSec,
 		lastActivityTime: time.Time{},
 		secTick:          time.NewTicker(time.Second),
@@ -145,8 +177,23 @@ func NewVideoWriter(name string, saveDirectory string, codec string, fileType st
 		PortableWidth:    1080,
 	}
 	pubsubmutex.RegisterTopic[*ProcessedImage](&v.pubsub, topicWriterImages)
+	pubsubmutex.RegisterTopic[AudioChunk](&v.pubsub, topicWriterAudio, pubsubmutex.TopicConfig{AllowDropping: true})
 
 	return v
+}
+
+// SetAudioFormat configures the PCM format for muxing audio into recorded clips.
+// Pass an empty AudioFormat{} to disable audio muxing.
+func (v *VideoWriter) SetAudioFormat(format AudioFormat) {
+	v.stateMu.Lock()
+	v.audioFormat = format
+	v.stateMu.Unlock()
+}
+
+func (v *VideoWriter) getAudioFormat() AudioFormat {
+	v.stateMu.RLock()
+	defer v.stateMu.RUnlock()
+	return v.audioFormat
 }
 
 func (v *VideoWriter) checkLastActivityTime(img *ProcessedImage) {
@@ -164,6 +211,8 @@ func (v *VideoWriter) checkLastActivityTime(img *ProcessedImage) {
 
 // Start runs the processes
 func (v *VideoWriter) Start() {
+	audioSub, _ := pubsubmutex.Subscribe[AudioChunk](&v.pubsub,
+		topicWriterAudio, v.pubsub.GetUniqueSubscriberID(), 512)
 	go func() {
 		v.videoStats.Start()
 		wg := sync.WaitGroup{}
@@ -222,6 +271,8 @@ func (v *VideoWriter) Start() {
 			frameBuffer.Close()
 		}()
 
+		writeBufferChan := v.writeBuffer.GetOldestChan()
+
 		// framebuffer to write buffers
 		wg.Add(1)
 		go func() {
@@ -242,8 +293,8 @@ func (v *VideoWriter) Start() {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-
-			writeBufferChan := v.writeBuffer.GetOldestChan()
+			audioCh := audioSub.Ch
+			defer audioSub.Unsubscribe()
 		WriteFileLoop:
 			for {
 				select {
@@ -255,6 +306,12 @@ func (v *VideoWriter) Start() {
 					if v.isStartRecord() {
 						v.transferPreBuffer()
 					}
+				case msg, ok := <-audioCh:
+					if !ok {
+						audioCh = nil
+						continue
+					}
+					v.handleAudioChunk(msg.Data)
 				case img, ok := <-writeBufferChan:
 					if !ok {
 						if img != nil {
@@ -265,6 +322,9 @@ func (v *VideoWriter) Start() {
 					if img == nil {
 						continue
 					}
+
+					// Drain any immediately queued audio chunks before writing video
+					v.drainAvailableAudio(audioCh)
 
 					if v.isStartRecord() {
 						v.transferPreBuffer()
@@ -302,17 +362,165 @@ func (v *VideoWriter) Start() {
 					}
 				}
 			}
+			v.drainAvailableAudio(audioCh)
 			v.closeRecord()
 			v.cleanupPreviewImg()
 		}()
 
 		// cleanup
 		wg.Wait()
+		v.closeWg.Wait()
 		v.secTick.Stop()
 		v.videoStats.Close()
 		v.pubsub.Close()
 		close(v.done)
 	}()
+}
+
+func (v *VideoWriter) drainAvailableAudio(audioCh <-chan pubsubmutex.Message[AudioChunk]) {
+	if audioCh == nil {
+		return
+	}
+	for {
+		select {
+		case msg, ok := <-audioCh:
+			if !ok {
+				return
+			}
+			v.handleAudioChunk(msg.Data)
+		default:
+			return
+		}
+	}
+}
+
+func (v *VideoWriter) handleAudioChunk(chunk AudioChunk) {
+	if len(chunk.Data) == 0 || !chunk.Format().IsValid() {
+		return
+	}
+	// Update target audio format for the next clip if not set yet or changed upstream.
+	if curFmt := v.getAudioFormat(); !curFmt.IsValid() || curFmt != chunk.Format() {
+		v.SetAudioFormat(chunk.Format())
+	}
+	// If source reconnected and re-anchored PTS backward significantly, reset the pre-buffer.
+	if n := len(v.audioPreBuffer); n > 0 && chunk.PTS+2*time.Second < v.audioPreBuffer[n-1].chunk.PTS {
+		v.audioPreBuffer = v.audioPreBuffer[:0]
+		v.clipAudioNextSeq = 0
+		v.hasLastClipAudioEnd = false
+		v.clipAudioStarted = false
+	}
+	v.audioNextSeq++
+	v.audioPreBuffer = append(v.audioPreBuffer, sequencedAudioChunk{
+		seq:   v.audioNextSeq,
+		chunk: chunk,
+	})
+	// Prune chunks outside the rolling retention window (by PTS, wall-clock age, and hard cap).
+	latestEnd := chunk.EndPTS()
+	cutoff := latestEnd - v.audioRetention
+	now := time.Now()
+	maxAge := v.audioRetention + 5*time.Second
+	maxChunks := int(v.audioRetention.Seconds()) * 100
+	if maxChunks < 2048 {
+		maxChunks = 2048
+	}
+	pruneIdx := 0
+	for pruneIdx < len(v.audioPreBuffer) {
+		c := v.audioPreBuffer[pruneIdx].chunk
+		tooOldPTS := c.EndPTS() < cutoff
+		tooOldWall := !c.CreatedTime.IsZero() && now.Sub(c.CreatedTime) > maxAge
+		overCap := len(v.audioPreBuffer)-pruneIdx > maxChunks
+		if tooOldPTS || tooOldWall || overCap {
+			pruneIdx++
+			continue
+		}
+		break
+	}
+	if pruneIdx > 0 {
+		remaining := len(v.audioPreBuffer) - pruneIdx
+		copy(v.audioPreBuffer, v.audioPreBuffer[pruneIdx:])
+		v.audioPreBuffer = v.audioPreBuffer[:remaining]
+	}
+
+	if v.isRecording() && (v.avWriterFull != nil || v.avWriterPortable != nil) {
+		frameInterval := time.Second / time.Duration(v.outFps)
+		v.flushAudioUpTo(v.clipLastVideoPTS+frameInterval, false)
+	}
+}
+
+func (v *VideoWriter) flushAudioUpTo(maxPTS time.Duration, trimEnd bool) {
+	if v.avWriterFull == nil && v.avWriterPortable == nil {
+		return
+	}
+	for _, sc := range v.audioPreBuffer {
+		if sc.seq < v.clipAudioNextSeq {
+			continue
+		}
+		chunk := sc.chunk
+		if trimEnd {
+			if chunk.PTS >= maxPTS {
+				break
+			}
+		} else if chunk.PTS > maxPTS {
+			break
+		}
+		// Guard against feeding mismatched PCM format into an open AV writer mid-clip (M2).
+		if v.clipAudioFormat.IsValid() && chunk.Format() != v.clipAudioFormat {
+			if !v.clipAudioMismatch {
+				v.clipAudioMismatch = true
+				log.Warnf("Skipping audio chunk with format %+v for %s (open clip expects %+v); will apply on next clip",
+					chunk.Format(), v.name, v.clipAudioFormat)
+			}
+			v.clipAudioNextSeq = sc.seq + 1
+			continue
+		}
+		var outChunk AudioChunk
+		if !v.clipAudioStarted {
+			startPTS := v.clipAudioStartPTS
+			if chunk.EndPTS() <= startPTS {
+				continue
+			}
+			trimmed, ok := chunk.TrimBefore(startPTS)
+			if !ok {
+				continue
+			}
+			outChunk = trimmed
+			v.clipAudioStarted = true
+		} else {
+			// Pass subsequent chunks intact without PTS-based trimming so minor
+			// RTP/resampler jitter never chops real audio samples.
+			outChunk = chunk
+		}
+		partiallyTrimmed := false
+		if trimEnd && outChunk.EndPTS() > maxPTS {
+			trimmed, ok := outChunk.TrimAfter(maxPTS)
+			if !ok {
+				break
+			}
+			outChunk = trimmed
+			partiallyTrimmed = true
+		}
+		relPTS := outChunk.PTS - v.clipBasePTS
+		if relPTS < 0 {
+			relPTS = 0
+		}
+		if v.avWriterFull != nil {
+			if err := v.avWriterFull.WriteAudio(outChunk, relPTS); err != nil {
+				log.Warnf("avWriterFull WriteAudio error (%s): %v", v.name, err)
+			}
+		}
+		if v.avWriterPortable != nil {
+			if err := v.avWriterPortable.WriteAudio(outChunk, relPTS); err != nil {
+				log.Warnf("avWriterPortable WriteAudio error (%s): %v", v.name, err)
+			}
+		}
+		v.clipAudioLastEndPTS = outChunk.EndPTS()
+		v.clipAudioHasEnd = true
+		if partiallyTrimmed {
+			// Leave sc.seq unadvanced so the next clip can consume the remaining tail via TrimBefore.
+			break
+		}
+		v.clipAudioNextSeq = sc.seq + 1
+	}
 }
 
 // Trigger to start recording
@@ -334,6 +542,15 @@ func (v *VideoWriter) Send(img ProcessedImage) {
 	}
 	pubsubmutex.Publish(&v.pubsub,
 		pubsubmutex.Message[*ProcessedImage]{Topic: topicWriterImages, Data: &img})
+}
+
+// SendAudio sends a normalized PCM AudioChunk to be muxed with recorded video.
+func (v *VideoWriter) SendAudio(chunk AudioChunk) {
+	if v.IsDone() || len(chunk.Data) == 0 {
+		return
+	}
+	pubsubmutex.Publish(&v.pubsub,
+		pubsubmutex.Message[AudioChunk]{Topic: topicWriterAudio, Data: chunk})
 }
 
 // Close notified by caller that input stream is done/closed
@@ -418,34 +635,86 @@ func (v *VideoWriter) clearWriteBuffer() {
 
 func (v *VideoWriter) openRecord(img Image, preview Image) {
 	timeNow := time.Now()
+	audFmt := v.getAudioFormat()
+	useAV := audFmt.IsValid()
+
+	v.clipHasPTS = img.HasPTS()
+	v.clipBasePTS = img.PTS()
+	v.clipBaseTime = img.CreatedTime()
+	v.clipLastVideoPTS = v.clipBasePTS
+	v.clipAudioNextSeq = 0
+	v.clipAudioStarted = false
+	v.clipAudioHasEnd = false
+	v.clipAudioStartPTS = v.clipBasePTS
+	if v.hasLastClipAudioEnd {
+		diff := v.clipBasePTS - v.lastClipAudioEndPTS
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff <= 500*time.Millisecond {
+			v.clipAudioStartPTS = v.lastClipAudioEndPTS
+		}
+	}
+	v.clipAudioFormat = audFmt
+	v.clipAudioMismatch = false
+
 	if v.saveFull {
 		saveFilenameFull := GetVideoFilename(timeNow, v.saveDirectory, v.name, v.fileType, false)
-		wFull, err := gocv.VideoWriterFile(saveFilenameFull,
-			v.codec, float64(v.outFps),
-			img.Width(), img.Height(), true)
-		if err == nil {
-			v.stateMu.Lock()
-			v.recording = true
-			v.stateMu.Unlock()
-			v.writerFull = wFull
-
-		} else {
-			log.Error("Could not open gocv writer full")
+		openedAV := false
+		if useAV {
+			wFull, err := openAVWriter(saveFilenameFull, v.codec, img.Width(), img.Height(), v.outFps, audFmt)
+			if err == nil {
+				v.stateMu.Lock()
+				v.recording = true
+				v.stateMu.Unlock()
+				v.avWriterFull = wFull
+				openedAV = true
+			} else {
+				log.Warnf("Could not open AV writer full (%s): %v; falling back to video-only gocv writer", saveFilenameFull, err)
+			}
+		}
+		if !openedAV {
+			wFull, err := gocv.VideoWriterFile(saveFilenameFull,
+				v.codec, float64(v.outFps),
+				img.Width(), img.Height(), true)
+			if err == nil {
+				v.stateMu.Lock()
+				v.recording = true
+				v.stateMu.Unlock()
+				v.writerFull = wFull
+			} else {
+				log.Error("Could not open gocv writer full")
+			}
 		}
 	}
 	if v.savePortable {
 		scaledImage := img.ScaleToWidth(v.PortableWidth)
 		saveFilenamePortable := GetVideoFilename(timeNow, v.saveDirectory, v.name, v.fileType, true)
-		wPortable, err := gocv.VideoWriterFile(saveFilenamePortable,
-			v.codec, float64(v.outFps),
-			scaledImage.Width(), scaledImage.Height(), true)
-		if err == nil {
-			v.stateMu.Lock()
-			v.recording = true
-			v.stateMu.Unlock()
-			v.writerPortable = wPortable
-		} else {
-			log.Error("Could not open gocv writer portable")
+		openedAV := false
+		if useAV {
+			wPortable, err := openAVWriter(saveFilenamePortable, v.codec, scaledImage.Width(), scaledImage.Height(), v.outFps, audFmt)
+			if err == nil {
+				v.stateMu.Lock()
+				v.recording = true
+				v.stateMu.Unlock()
+				v.avWriterPortable = wPortable
+				openedAV = true
+			} else {
+				log.Warnf("Could not open AV writer portable (%s): %v; falling back to video-only gocv writer", saveFilenamePortable, err)
+			}
+		}
+		if !openedAV {
+			wPortable, err := gocv.VideoWriterFile(saveFilenamePortable,
+				v.codec, float64(v.outFps),
+				scaledImage.Width(), scaledImage.Height(), true)
+			if err == nil {
+				v.stateMu.Lock()
+				v.recording = true
+				v.stateMu.Unlock()
+				v.writerPortable = wPortable
+			} else {
+				log.Error("Could not open gocv writer portable")
+			}
 		}
 		scaledImage.Cleanup()
 	}
@@ -460,6 +729,35 @@ func (v *VideoWriter) openRecord(img Image, preview Image) {
 }
 
 func (v *VideoWriter) closeRecord() {
+	if v.avWriterFull != nil || v.avWriterPortable != nil {
+		frameInterval := time.Second / time.Duration(v.outFps)
+		v.flushAudioUpTo(v.clipLastVideoPTS+frameInterval, true)
+		if v.clipAudioHasEnd {
+			v.lastClipAudioEndPTS = v.clipAudioLastEndPTS
+			v.hasLastClipAudioEnd = true
+		}
+	}
+	if v.avWriterFull != nil || v.avWriterPortable != nil {
+		wFull := v.avWriterFull
+		wPortable := v.avWriterPortable
+		v.avWriterFull = nil
+		v.avWriterPortable = nil
+		name := v.name
+		v.closeWg.Add(1)
+		go func() {
+			defer v.closeWg.Done()
+			if wFull != nil {
+				if err := wFull.Close(); err != nil {
+					log.Warnf("avWriterFull Close error (%s): %v", name, err)
+				}
+			}
+			if wPortable != nil {
+				if err := wPortable.Close(); err != nil {
+					log.Warnf("avWriterPortable Close error (%s): %v", name, err)
+				}
+			}
+		}()
+	}
 	if v.writerFull != nil {
 		v.writerFull.Close()
 		v.writerFull = nil
@@ -488,7 +786,33 @@ func (v *VideoWriter) isActivityExpired() bool {
 
 func (v *VideoWriter) writeRecord(img Image) {
 	v.videoStats.AddAccepted()
-	if v.writerFull != nil {
+
+	var relPTS time.Duration
+	if v.clipHasPTS && img.HasPTS() {
+		relPTS = img.PTS() - v.clipBasePTS
+		if relPTS < 0 {
+			relPTS = 0
+		}
+		v.clipLastVideoPTS = img.PTS()
+	} else {
+		relPTS = img.CreatedTime().Sub(v.clipBaseTime)
+		if relPTS < 0 {
+			relPTS = 0
+		}
+		v.clipLastVideoPTS = v.clipBasePTS + relPTS
+	}
+
+	if v.avWriterFull != nil {
+		if img.SharedMat != nil {
+			img.SharedMat.Guard.RLock()
+			if sharedmat.Filled(&img.SharedMat.Mat) {
+				if err := v.avWriterFull.WriteVideo(img.SharedMat.Mat, relPTS); err != nil {
+					log.Warnf("avWriterFull WriteVideo error (%s): %v", v.name, err)
+				}
+			}
+			img.SharedMat.Guard.RUnlock()
+		}
+	} else if v.writerFull != nil {
 		if img.SharedMat != nil {
 			img.SharedMat.Guard.RLock()
 			if sharedmat.Filled(&img.SharedMat.Mat) {
@@ -497,7 +821,20 @@ func (v *VideoWriter) writeRecord(img Image) {
 			img.SharedMat.Guard.RUnlock()
 		}
 	}
-	if v.writerPortable != nil {
+
+	if v.avWriterPortable != nil {
+		scaledImage := img.ScaleToWidth(v.PortableWidth)
+		if scaledImage.SharedMat != nil {
+			scaledImage.SharedMat.Guard.RLock()
+			if sharedmat.Filled(&scaledImage.SharedMat.Mat) {
+				if err := v.avWriterPortable.WriteVideo(scaledImage.SharedMat.Mat, relPTS); err != nil {
+					log.Warnf("avWriterPortable WriteVideo error (%s): %v", v.name, err)
+				}
+			}
+			scaledImage.SharedMat.Guard.RUnlock()
+		}
+		scaledImage.Cleanup()
+	} else if v.writerPortable != nil {
 		scaledImage := img.ScaleToWidth(v.PortableWidth)
 		if scaledImage.SharedMat != nil {
 			scaledImage.SharedMat.Guard.RLock()
@@ -507,6 +844,11 @@ func (v *VideoWriter) writeRecord(img Image) {
 			scaledImage.SharedMat.Guard.RUnlock()
 		}
 		scaledImage.Cleanup()
+	}
+
+	if v.avWriterFull != nil || v.avWriterPortable != nil {
+		frameInterval := time.Second / time.Duration(v.outFps)
+		v.flushAudioUpTo(v.clipLastVideoPTS+frameInterval, false)
 	}
 }
 

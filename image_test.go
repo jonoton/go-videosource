@@ -131,4 +131,3 @@ func TestScaleToFit(t *testing.T) {
 		img.Cleanup()
 	}
 }
-
