@@ -37,11 +37,15 @@ struct av_reader_t {
     int64_t deadline_us;
     int abort_flag;
 
+    int is_rtsp;
+    int64_t video_frame_dur_us;
+
     int has_base_pts;
     int64_t base_pts_us;
 
     int has_video_pts;
     int64_t last_video_pts_us;
+    int64_t video_pts_offset_us;
 
     int has_audio_pts;
     int64_t last_audio_pts_us;
@@ -50,6 +54,21 @@ struct av_reader_t {
 
     int audio_offset_checked;
     int64_t audio_pts_offset_us;
+
+    int emit_video_packets;
+    int emitted_current_pkt;
+    uint8_t *pkt_buf;
+    int pkt_buf_cap;
+    int has_pkt_dts;
+    int64_t last_pkt_dts_us;
+    int64_t max_pkt_pts_us;
+    uint64_t pkt_count;
+    int64_t pkt_pts_offset_us;
+
+    int64_t min_decode_interval_us;
+    int has_next_decode_pts;
+    int64_t next_decode_pts_us;
+    int64_t last_decoded_wall_us;
 
     int pending_video_drain;
     int pending_audio_drain;
@@ -220,6 +239,17 @@ av_reader_t *av_reader_open(const char *url,
                             int enable_audio,
                             char *err_buf,
                             int err_buf_len) {
+    return av_reader_open_ex(url, options_str, timeout_ms, enable_audio, 0, 0, err_buf, err_buf_len);
+}
+
+av_reader_t *av_reader_open_ex(const char *url,
+                               const char *options_str,
+                               int timeout_ms,
+                               int enable_audio,
+                               int emit_video_packets,
+                               int max_decode_fps,
+                               char *err_buf,
+                               int err_buf_len) {
     if (!url || url[0] == '\0') {
         set_err(err_buf, err_buf_len, "empty url", 0);
         return NULL;
@@ -230,10 +260,16 @@ av_reader_t *av_reader_open(const char *url,
         set_err(err_buf, err_buf_len, "out of memory", 0);
         return NULL;
     }
+    r->is_rtsp = is_rtsp_url(url) ? 1 : 0;
+    r->video_frame_dur_us = 33333;
     r->video_stream_idx = -1;
     r->audio_stream_idx = -1;
     r->sws_src_fmt = AV_PIX_FMT_NONE;
     r->swr_in_fmt = AV_SAMPLE_FMT_NONE;
+    r->emit_video_packets = emit_video_packets ? 1 : 0;
+    if (max_decode_fps > 0) {
+        r->min_decode_interval_us = 1000000LL / (int64_t)max_decode_fps;
+    }
     if (timeout_ms > 0) {
         r->timeout_us = (int64_t)timeout_ms * 1000LL;
     }
@@ -288,6 +324,18 @@ av_reader_t *av_reader_open(const char *url,
         return NULL;
     }
     r->video_stream_idx = ret;
+    {
+        AVStream *vst = r->fmt_ctx->streams[r->video_stream_idx];
+        AVRational vfr = av_guess_frame_rate(r->fmt_ctx, vst, NULL);
+        if (vfr.num <= 0 || vfr.den <= 0) vfr = vst->avg_frame_rate;
+        if (vfr.num <= 0 || vfr.den <= 0) vfr = vst->r_frame_rate;
+        if (vfr.num > 0 && vfr.den > 0) {
+            int64_t dur = av_rescale_q(1, av_inv_q(vfr), (AVRational){1, 1000000});
+            if (dur >= 1000 && dur <= 2000000) {
+                r->video_frame_dur_us = dur;
+            }
+        }
+    }
 
     r->video_dec_ctx = avcodec_alloc_context3(vdec);
     if (!r->video_dec_ctx) {
@@ -371,6 +419,7 @@ void av_reader_close(av_reader_t *r) {
     if (r->audio_frame) av_frame_free(&r->audio_frame);
     if (r->sws_ctx) sws_freeContext(r->sws_ctx);
     if (r->bgr_buf) av_free(r->bgr_buf);
+    if (r->pkt_buf) av_free(r->pkt_buf);
     if (r->swr_ctx) swr_free(&r->swr_ctx);
     av_channel_layout_uninit(&r->swr_in_layout);
     if (r->pcm_buf) av_free(r->pcm_buf);
@@ -401,6 +450,205 @@ int av_reader_video_height(const av_reader_t *r) {
     return (r && r->video_dec_ctx) ? r->video_dec_ctx->height : 0;
 }
 
+int av_reader_get_video_params(const av_reader_t *r, av_reader_video_params_t *out) {
+    if (!r || !out || !r->fmt_ctx || r->video_stream_idx < 0) {
+        return -1;
+    }
+    memset(out, 0, sizeof(*out));
+    AVStream *st = r->fmt_ctx->streams[r->video_stream_idx];
+    if (!st || !st->codecpar) {
+        return -1;
+    }
+    const AVCodecParameters *cp = st->codecpar;
+    out->codec_id = (int)cp->codec_id;
+    const char *cname = avcodec_get_name(cp->codec_id);
+    if (cname) {
+        snprintf(out->codec_name, sizeof(out->codec_name), "%s", cname);
+    }
+    out->width = cp->width > 0 ? cp->width : (r->video_dec_ctx ? r->video_dec_ctx->width : 0);
+    out->height = cp->height > 0 ? cp->height : (r->video_dec_ctx ? r->video_dec_ctx->height : 0);
+    out->pix_fmt = cp->format;
+    out->profile = cp->profile;
+    out->level = cp->level;
+    out->bit_rate = cp->bit_rate;
+    out->time_base_num = st->time_base.num;
+    out->time_base_den = st->time_base.den;
+    AVRational fr = av_guess_frame_rate(r->fmt_ctx, st, NULL);
+    if (fr.num > 0 && fr.den > 0) {
+        out->fps_num = fr.num;
+        out->fps_den = fr.den;
+    } else if (st->avg_frame_rate.num > 0 && st->avg_frame_rate.den > 0) {
+        out->fps_num = st->avg_frame_rate.num;
+        out->fps_den = st->avg_frame_rate.den;
+    } else if (st->r_frame_rate.num > 0 && st->r_frame_rate.den > 0) {
+        out->fps_num = st->r_frame_rate.num;
+        out->fps_den = st->r_frame_rate.den;
+    }
+    out->extradata = cp->extradata;
+    out->extradata_size = cp->extradata_size;
+    return 0;
+}
+
+static int convert_video_packet_to_event(av_reader_t *r, av_reader_event_t *ev) {
+    AVPacket *pkt = r->pkt;
+    if (!pkt || !pkt->data || pkt->size <= 0) {
+        return -1;
+    }
+    if (pkt->size > r->pkt_buf_cap) {
+        if (r->pkt_buf) av_free(r->pkt_buf);
+        r->pkt_buf = (uint8_t *)av_malloc((size_t)pkt->size);
+        if (!r->pkt_buf) {
+            r->pkt_buf_cap = 0;
+            return -1;
+        }
+        r->pkt_buf_cap = pkt->size;
+    }
+    memcpy(r->pkt_buf, pkt->data, (size_t)pkt->size);
+
+    AVStream *st = r->fmt_ctx->streams[r->video_stream_idx];
+    int64_t raw_pts = pkt->pts;
+    int64_t raw_dts = pkt->dts;
+    int has_raw_pts = (raw_pts != AV_NOPTS_VALUE);
+    int has_raw_dts = (raw_dts != AV_NOPTS_VALUE);
+
+    int64_t step_us = r->video_frame_dur_us > 0 ? r->video_frame_dur_us : 33333;
+    if (pkt->duration > 0) {
+        int64_t pd = stream_pts_to_us(st, pkt->duration);
+        if (pd >= 1000 && pd <= 2000000) {
+            step_us = pd;
+        }
+    }
+
+    int64_t pts_us = 0;
+    int64_t dts_us = 0;
+    if (has_raw_dts) {
+        int64_t abs_dts_us = stream_pts_to_us(st, raw_dts);
+        // Anchor base_pts_us to PTS when available so B-frame negative initial DTS does not shift A/V sync.
+        if (!r->has_base_pts) {
+            if (has_raw_pts) {
+                anchor_base_pts(r, stream_pts_to_us(st, raw_pts));
+            } else {
+                anchor_base_pts(r, abs_dts_us);
+            }
+        }
+        int64_t rel_dts_us = abs_dts_us - r->base_pts_us + r->pkt_pts_offset_us;
+        if (!r->has_pkt_dts) {
+            if (rel_dts_us < -2000000LL) {
+                r->pkt_pts_offset_us -= rel_dts_us;
+                rel_dts_us = 0;
+            } else if (rel_dts_us < 0) {
+                // Clamp small startup negative DTS (e.g. B-frame reorder or audio-first base) without
+                // permanently shifting later packets ahead of audio.
+                rel_dts_us = 0;
+            }
+        } else {
+            int64_t delta = rel_dts_us - r->last_pkt_dts_us;
+            // Re-anchor smoothly across RTSP RTCP SR backward/forward timestamp jumps
+            if (delta < -500000LL || (r->is_rtsp && delta > 5000000LL)) {
+                int64_t target_dts_us = r->last_pkt_dts_us + step_us;
+                r->pkt_pts_offset_us += (target_dts_us - rel_dts_us);
+                rel_dts_us = target_dts_us;
+            } else if (rel_dts_us < 0) {
+                rel_dts_us = 0;
+            }
+        }
+        dts_us = rel_dts_us;
+        if (has_raw_pts) {
+            int64_t abs_pts_us = stream_pts_to_us(st, raw_pts);
+            pts_us = abs_pts_us - r->base_pts_us + r->pkt_pts_offset_us;
+            if (pts_us < dts_us || (pts_us - dts_us) > 5000000LL) {
+                pts_us = dts_us;
+            }
+        } else {
+            pts_us = dts_us;
+        }
+    } else if (has_raw_pts) {
+        // Stream provides PTS without DTS (common on RTSP/RTP): synthesize monotonic DTS while
+        // preserving true PTS display order across B-frames.
+        int64_t abs_pts_us = stream_pts_to_us(st, raw_pts);
+        anchor_base_pts(r, abs_pts_us);
+        int64_t rel_pts_us = abs_pts_us - r->base_pts_us + r->pkt_pts_offset_us;
+        if (!r->has_pkt_dts) {
+            if (rel_pts_us < -2000000LL) {
+                r->pkt_pts_offset_us -= rel_pts_us;
+                rel_pts_us = 0;
+            } else if (rel_pts_us < 0) {
+                rel_pts_us = 0;
+            }
+            pts_us = rel_pts_us;
+            dts_us = pts_us;
+        } else {
+            int64_t ref_pts = r->max_pkt_pts_us;
+            int64_t delta = rel_pts_us - ref_pts;
+            if (delta < -500000LL || (r->is_rtsp && delta > 5000000LL)) {
+                int64_t target_pts_us = ref_pts + step_us;
+                r->pkt_pts_offset_us += (target_pts_us - rel_pts_us);
+                rel_pts_us = target_pts_us;
+            } else if (rel_pts_us < 0) {
+                rel_pts_us = 0;
+            }
+            pts_us = rel_pts_us;
+
+            int64_t cand_dts = r->last_pkt_dts_us + step_us;
+            // Allow startup B-frame reorder depth (1-2 frames) without inflating DTS past early B-frame PTS.
+            if (r->pkt_count == 1 && pts_us >= r->last_pkt_dts_us + step_us + (step_us / 2)) {
+                cand_dts = r->last_pkt_dts_us + 1;
+            } else if (r->pkt_count == 2 && pts_us < r->max_pkt_pts_us &&
+                       pts_us >= r->last_pkt_dts_us + step_us + (step_us / 2)) {
+                cand_dts = r->last_pkt_dts_us + 1;
+            }
+
+            if (cand_dts > pts_us) {
+                if (pts_us > r->last_pkt_dts_us) {
+                    dts_us = pts_us;
+                } else {
+                    dts_us = r->last_pkt_dts_us + 1;
+                    pts_us = dts_us;
+                }
+            } else if ((pts_us - cand_dts) > 500000LL || (pts_us - cand_dts) < (step_us / 4)) {
+                dts_us = pts_us;
+            } else {
+                dts_us = cand_dts;
+            }
+        }
+    } else if (r->has_pkt_dts) {
+        dts_us = r->last_pkt_dts_us + step_us;
+        pts_us = dts_us;
+    }
+
+    if (r->has_pkt_dts && dts_us <= r->last_pkt_dts_us) {
+        dts_us = r->last_pkt_dts_us + 1;
+        if (pts_us < dts_us) {
+            pts_us = dts_us;
+        }
+    }
+    r->last_pkt_dts_us = dts_us;
+    if (!r->has_pkt_dts || pts_us > r->max_pkt_pts_us) {
+        r->max_pkt_pts_us = pts_us;
+    }
+    r->has_pkt_dts = 1;
+    r->pkt_count++;
+
+    int64_t dur_us = 0;
+    if (pkt->duration > 0) {
+        dur_us = stream_pts_to_us(st, pkt->duration);
+        if (dur_us < 0) dur_us = 0;
+    }
+
+    ev->type = AV_READER_EVENT_VIDEO_PACKET;
+    ev->data = r->pkt_buf;
+    ev->data_size = pkt->size;
+    ev->width = r->video_dec_ctx ? r->video_dec_ctx->width : 0;
+    ev->height = r->video_dec_ctx ? r->video_dec_ctx->height : 0;
+    ev->sample_rate = 0;
+    ev->channels = 0;
+    ev->pts_us = pts_us;
+    ev->dts_us = dts_us;
+    ev->duration_us = dur_us;
+    ev->is_keyframe = (pkt->flags & AV_PKT_FLAG_KEY) ? 1 : 0;
+    return 0;
+}
+
 static int convert_video_frame_to_event(av_reader_t *r, av_reader_event_t *ev) {
     AVFrame *f = r->video_frame;
     int w = f->width;
@@ -408,6 +656,89 @@ static int convert_video_frame_to_event(av_reader_t *r, av_reader_event_t *ev) {
     enum AVPixelFormat src_fmt = (enum AVPixelFormat)f->format;
     if (w <= 0 || h <= 0 || src_fmt == AV_PIX_FMT_NONE) {
         return -1;
+    }
+
+    int64_t pts_raw = f->best_effort_timestamp;
+    if (pts_raw == AV_NOPTS_VALUE) {
+        pts_raw = f->pts;
+    }
+    int64_t step_us = r->video_frame_dur_us > 0 ? r->video_frame_dur_us : 33333;
+    int64_t pts_us = 0;
+    if (pts_raw != AV_NOPTS_VALUE) {
+        int64_t abs_us = stream_pts_to_us(r->fmt_ctx->streams[r->video_stream_idx], pts_raw);
+        anchor_base_pts(r, abs_us);
+        int64_t rel_us = abs_us - r->base_pts_us + r->video_pts_offset_us;
+        if (!r->has_video_pts) {
+            if (rel_us < -2000000LL) {
+                r->video_pts_offset_us -= rel_us;
+                rel_us = 0;
+            } else if (rel_us < 0) {
+                // Clamp small startup negative PTS (e.g. audio-first base) without permanent A/V offset.
+                rel_us = 0;
+            }
+        } else {
+            int64_t delta = rel_us - r->last_video_pts_us;
+            // Re-anchor smoothly across RTSP RTCP SR backward/forward timestamp jumps so
+            // pts_us never clamps to 0 and stalls downstream pacing or stale detection.
+            if (delta < -500000LL || (r->is_rtsp && delta > 5000000LL)) {
+                int aligned = 0;
+                if (r->has_pkt_dts && r->pkt_pts_offset_us != r->video_pts_offset_us) {
+                    int64_t pkt_aligned = abs_us - r->base_pts_us + r->pkt_pts_offset_us;
+                    int64_t pkt_delta = pkt_aligned - r->last_video_pts_us;
+                    if (pkt_delta >= -500000LL && pkt_delta <= 2000000LL) {
+                        r->video_pts_offset_us = r->pkt_pts_offset_us;
+                        rel_us = pkt_aligned > r->last_video_pts_us ? pkt_aligned : (r->last_video_pts_us + 1);
+                        aligned = 1;
+                    }
+                }
+                if (!aligned) {
+                    int64_t target_pts_us = r->last_video_pts_us + step_us;
+                    r->video_pts_offset_us += (target_pts_us - rel_us);
+                    rel_us = target_pts_us;
+                }
+            } else if (delta <= 0) {
+                rel_us = r->last_video_pts_us + 1;
+            }
+        }
+        pts_us = rel_us;
+    } else if (r->has_video_pts) {
+        pts_us = r->last_video_pts_us + step_us;
+    }
+    r->last_video_pts_us = pts_us;
+    r->has_video_pts = 1;
+
+    // Optional decode-to-BGR throttle: skip expensive sws_scale when decoded frames arrive
+    // faster than max_decode_fps while compressed packets and audio still flow at full rate.
+    // Uses a drift-free cadence grid with small RTP rounding tolerance and a live RTSP
+    // wall-clock safety net so non-divisor camera frame rates hit target FPS and broken
+    // timestamps can never stall decoded output.
+    if (r->min_decode_interval_us > 0) {
+        int64_t now_wall_us = r->is_rtsp ? av_gettime_relative() : 0;
+        if (!r->has_next_decode_pts) {
+            r->next_decode_pts_us = pts_us + r->min_decode_interval_us;
+            r->has_next_decode_pts = 1;
+            r->last_decoded_wall_us = now_wall_us;
+        } else {
+            int64_t tol_us = 1000LL;
+            if (tol_us > r->min_decode_interval_us / 4) {
+                tol_us = r->min_decode_interval_us / 4;
+            }
+            int pts_due = (pts_us + tol_us >= r->next_decode_pts_us);
+            int wall_due = (r->is_rtsp && r->last_decoded_wall_us > 0 &&
+                            (now_wall_us - r->last_decoded_wall_us) >= (r->min_decode_interval_us * 2));
+            if (!pts_due && !wall_due) {
+                return 1;
+            }
+            if (pts_due) {
+                r->next_decode_pts_us += r->min_decode_interval_us;
+                if (r->next_decode_pts_us <= pts_us) {
+                    r->next_decode_pts_us = pts_us + r->min_decode_interval_us;
+                }
+            } else {
+                r->next_decode_pts_us = pts_us + r->min_decode_interval_us;
+            }
+            r->last_decoded_wall_us = now_wall_us;
+        }
     }
 
     if (!r->sws_ctx || r->sws_width != w || r->sws_height != h || r->sws_src_fmt != src_fmt) {
@@ -441,22 +772,6 @@ static int convert_video_frame_to_event(av_reader_t *r, av_reader_event_t *ev) {
     int dst_linesize[4] = { w * 3, 0, 0, 0 };
     sws_scale(r->sws_ctx, (const uint8_t *const *)f->data, f->linesize, 0, h, dst_data, dst_linesize);
 
-    int64_t pts_raw = f->best_effort_timestamp;
-    if (pts_raw == AV_NOPTS_VALUE) {
-        pts_raw = f->pts;
-    }
-    int64_t pts_us = 0;
-    if (pts_raw != AV_NOPTS_VALUE) {
-        int64_t abs_us = stream_pts_to_us(r->fmt_ctx->streams[r->video_stream_idx], pts_raw);
-        anchor_base_pts(r, abs_us);
-        pts_us = abs_us - r->base_pts_us;
-        if (pts_us < 0) pts_us = 0;
-    } else if (r->has_video_pts) {
-        pts_us = r->last_video_pts_us + 33333;
-    }
-    r->last_video_pts_us = pts_us;
-    r->has_video_pts = 1;
-
     ev->type = AV_READER_EVENT_VIDEO;
     ev->data = r->bgr_buf;
     ev->data_size = w * h * 3;
@@ -465,7 +780,9 @@ static int convert_video_frame_to_event(av_reader_t *r, av_reader_event_t *ev) {
     ev->sample_rate = 0;
     ev->channels = 0;
     ev->pts_us = pts_us;
+    ev->dts_us = pts_us;
     ev->duration_us = 0;
+    ev->is_keyframe = 0;
     return 0;
 }
 
@@ -520,9 +837,11 @@ static int convert_audio_frame_to_event(av_reader_t *r, av_reader_event_t *ev) {
         raw_pts_us = abs_us - r->base_pts_us;
 
         // Guard against RTSP cameras whose initial audio RTP clock differs from video before RTCP SR
-        if (!r->audio_offset_checked && r->has_video_pts) {
+        int has_vref = (r->has_video_pts || r->has_pkt_dts);
+        int64_t vref_pts_us = r->has_video_pts ? r->last_video_pts_us : r->last_pkt_dts_us;
+        if (!r->audio_offset_checked && has_vref) {
             r->audio_offset_checked = 1;
-            int64_t diff = raw_pts_us - r->last_video_pts_us;
+            int64_t diff = raw_pts_us - vref_pts_us;
             if (diff > 2000000LL || diff < -2000000LL) {
                 r->audio_pts_offset_us = -diff;
             }
@@ -556,7 +875,9 @@ static int convert_audio_frame_to_event(av_reader_t *r, av_reader_event_t *ev) {
             if (drift > 500000LL) {
                 // Only re-anchor forward on a genuine dropout (where video also advanced),
                 // not on a spurious RTCP SR audio-only jump ahead of video.
-                if (r->has_video_pts && raw_pts_us > r->last_video_pts_us + 1000000LL) {
+                int has_vref2 = (r->has_video_pts || r->has_pkt_dts);
+                int64_t vref_pts_us2 = r->has_video_pts ? r->last_video_pts_us : r->last_pkt_dts_us;
+                if (has_vref2 && raw_pts_us > vref_pts_us2 + 1000000LL) {
                     r->audio_pts_offset_us -= drift;
                 } else {
                     r->audio_timeline_base_us = raw_pts_us;
@@ -679,12 +1000,20 @@ int av_reader_read_event(av_reader_t *r, av_reader_event_t *out_event) {
         }
 
         if (r->pkt->stream_index == r->video_stream_idx) {
+            if (r->emit_video_packets && !r->emitted_current_pkt) {
+                r->emitted_current_pkt = 1;
+                r->has_pending_pkt = 1;
+                if (convert_video_packet_to_event(r, out_event) == 0) {
+                    return AV_READER_EVENT_VIDEO_PACKET;
+                }
+            }
             int sret = avcodec_send_packet(r->video_dec_ctx, r->pkt);
             if (sret == AVERROR(EAGAIN)) {
                 r->has_pending_pkt = 1;
                 r->pending_video_drain = 1;
             } else {
                 r->has_pending_pkt = 0;
+                r->emitted_current_pkt = 0;
                 av_packet_unref(r->pkt);
                 if (sret >= 0) {
                     r->pending_video_drain = 1;

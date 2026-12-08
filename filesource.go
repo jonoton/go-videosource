@@ -11,11 +11,16 @@ import (
 type FileSource struct {
 	BaseVideo
 	filename     string
-	audioEnabled bool
-	hasAudio     bool
-	audioFormat  AudioFormat
-	audioHandler func(AudioChunk)
-	av           *avReader
+	audioEnabled       bool
+	hasAudio           bool
+	audioFormat        AudioFormat
+	audioHandler       func(AudioChunk)
+	passthroughEnabled bool
+	hasVideoPackets    bool
+	videoParams        VideoStreamParams
+	packetHandler      func(VideoPacket)
+	maxDecodeFps       int
+	av                 *avReader
 	readMu       sync.Mutex
 }
 
@@ -63,15 +68,62 @@ func (f *FileSource) SetAudioHandler(handler func(AudioChunk)) {
 	f.audioHandler = handler
 }
 
+// SetPacketPassthroughEnabled enables or disables emitting compressed video packets for stream-copy recording.
+func (f *FileSource) SetPacketPassthroughEnabled(enabled bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.passthroughEnabled = enabled
+}
+
+// IsPacketPassthroughEnabled reports whether compressed video packet passthrough is requested.
+func (f *FileSource) IsPacketPassthroughEnabled() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.passthroughEnabled
+}
+
+// HasVideoPackets reports whether the opened file emits compressed video packets.
+func (f *FileSource) HasVideoPackets() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.hasVideoPackets
+}
+
+// VideoStreamParams returns the compressed video stream codec parameters when available.
+func (f *FileSource) VideoStreamParams() VideoStreamParams {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.videoParams.Clone()
+}
+
+// SetVideoPacketHandler registers a callback invoked for each compressed VideoPacket.
+func (f *FileSource) SetVideoPacketHandler(handler func(VideoPacket)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.packetHandler = handler
+}
+
+// SetMaxDecodeFps throttles YUV-to-BGR decode conversion while still emitting all compressed packets and audio.
+func (f *FileSource) SetMaxDecodeFps(fps int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if fps < 0 {
+		fps = 0
+	}
+	f.maxDecodeFps = fps
+}
+
 // Initialize implements interface
 func (f *FileSource) Initialize() (ok bool) {
 	f.mu.Lock()
 	audioEnabled := f.audioEnabled
+	passthroughEnabled := f.passthroughEnabled
+	maxDecodeFps := f.maxDecodeFps
 	filename := f.filename
 	f.mu.Unlock()
 
-	if audioEnabled {
-		reader, err := openAVReader(filename, "", 0, true)
+	if audioEnabled || passthroughEnabled {
+		reader, err := openAVReaderEx(filename, "", 0, audioEnabled, passthroughEnabled, maxDecodeFps)
 		if err != nil {
 			log.Warnf("Could not open AV capture file %s: %v", filename, err)
 			return
@@ -80,6 +132,8 @@ func (f *FileSource) Initialize() (ok bool) {
 		f.av = reader
 		f.hasAudio = reader.HasAudio()
 		f.audioFormat = reader.AudioFormat()
+		f.videoParams = reader.VideoStreamParams()
+		f.hasVideoPackets = passthroughEnabled && f.videoParams.IsValid()
 		f.status = Connected
 		f.mu.Unlock()
 		ok = true
@@ -110,6 +164,8 @@ func (f *FileSource) Cleanup() {
 	}
 	f.hasAudio = false
 	f.audioFormat = AudioFormat{}
+	f.hasVideoPackets = false
+	f.videoParams = VideoStreamParams{}
 	f.status = Disconnected
 	f.mu.Unlock()
 
@@ -135,8 +191,15 @@ func (f *FileSource) ReadImage() (done bool, image Image) {
 		f.readMu.Lock()
 		defer f.readMu.Unlock()
 		for {
-			evType, img, chunk := av.ReadEvent()
+			evType, img, chunk, pkt := av.ReadEvent()
 			switch evType {
+			case avEventVideoPacket:
+				f.mu.Lock()
+				handler := f.packetHandler
+				f.mu.Unlock()
+				if handler != nil {
+					handler(pkt)
+				}
 			case avEventVideo:
 				return false, img
 			case avEventAudio:

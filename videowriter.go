@@ -2,11 +2,13 @@ package videosource
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jonoton/go-framebuffer"
@@ -19,7 +21,7 @@ import (
 )
 
 const topicWriterImages = "topic-writer-images"
-const topicWriterAudio = "topic-writer-audio"
+const defaultPassthroughRetryCooldown = 30 * time.Second
 
 // SaveImage will save an Image
 func SaveImage(img Image, t time.Time, saveDirectory string, jpegQuality int, name string, title string, percentage string) (savePath string) {
@@ -64,6 +66,14 @@ type sequencedAudioChunk struct {
 	chunk AudioChunk
 }
 
+type portableTranscodeJob struct {
+	fullPath     string
+	portablePath string
+	codec        string
+	targetWidth  int
+	allowHW      bool
+}
+
 // VideoWriter writes Images (and optional PTS-synchronized AudioChunks)
 type VideoWriter struct {
 	stateMu             sync.RWMutex
@@ -104,9 +114,37 @@ type VideoWriter struct {
 	lastClipAudioEndPTS time.Duration
 	hasLastClipAudioEnd bool
 	closeWg             sync.WaitGroup
+	portableJobs             chan portableTranscodeJob
+	portableWg               sync.WaitGroup
+	portableCtx              context.Context
+	portableCancel           context.CancelFunc
+	hardwareEncode           bool
+	asyncPortable            bool
+	passthrough              bool
+	passthroughFallback      bool
+	passthroughRetryAfter    time.Time
+	passthroughRetryCooldown time.Duration
+	passthroughWarnNoKF      bool
+	videoStreamParams        VideoStreamParams
+	packetPreBuffer          []VideoPacket
+	inPktSeq                 atomic.Uint64
+	hasLastPktSeq            bool
+	lastPktSeq               uint64
+	waitKeyframeAfterDrop    bool
+	clipFullPath        string
+	clipPortablePath    string
+	clipIsPassthrough   bool
+	clipNeedAsyncPort   bool
+	rotateOnKeyframe    bool
+	latestPreviewMu     sync.Mutex
+	latestPreviewImg    *Image
+	clipPreviewPending  bool
+	clipPreviewTime     time.Time
 	activitySec         int
 	lastActivityTime    time.Time
 	secTick             *time.Ticker
+	audioCh             chan AudioChunk
+	packetCh            chan VideoPacket
 	recordChan          chan bool
 	done                chan bool
 	cancel              chan bool
@@ -141,6 +179,8 @@ func NewVideoWriter(name string, saveDirectory string, codec string, fileType st
 		retentionSec = 15
 	}
 
+	portableCtx, portableCancel := context.WithCancel(context.Background())
+
 	v := &VideoWriter{
 		record:         false,
 		recording:      false,
@@ -166,7 +206,13 @@ func NewVideoWriter(name string, saveDirectory string, codec string, fileType st
 		activitySec:      timeoutSec,
 		lastActivityTime: time.Time{},
 		secTick:          time.NewTicker(time.Second),
-		recordChan:       make(chan bool),
+		audioCh:          make(chan AudioChunk, 512),
+		packetCh:         make(chan VideoPacket, 512),
+		recordChan:       make(chan bool, 1),
+		portableJobs:             make(chan portableTranscodeJob, 64),
+		portableCtx:              portableCtx,
+		portableCancel:           portableCancel,
+		passthroughRetryCooldown: defaultPassthroughRetryCooldown,
 		done:             make(chan bool),
 		cancel:           make(chan bool),
 		videoStats:       NewVideoStats(),
@@ -177,7 +223,6 @@ func NewVideoWriter(name string, saveDirectory string, codec string, fileType st
 		PortableWidth:    1080,
 	}
 	pubsubmutex.RegisterTopic[*ProcessedImage](&v.pubsub, topicWriterImages)
-	pubsubmutex.RegisterTopic[AudioChunk](&v.pubsub, topicWriterAudio, pubsubmutex.TopicConfig{AllowDropping: true})
 
 	return v
 }
@@ -196,6 +241,141 @@ func (v *VideoWriter) getAudioFormat() AudioFormat {
 	return v.audioFormat
 }
 
+// SetHardwareEncode enables or disables probing hardware video encoders (with software fallback).
+func (v *VideoWriter) SetHardwareEncode(enabled bool) {
+	v.stateMu.Lock()
+	v.hardwareEncode = enabled
+	v.stateMu.Unlock()
+}
+
+// SetAsyncPortable enables or disables generating Portable copies asynchronously after Full clip close.
+func (v *VideoWriter) SetAsyncPortable(enabled bool) {
+	v.stateMu.Lock()
+	v.asyncPortable = enabled
+	v.stateMu.Unlock()
+}
+
+// SetPassthrough enables or disables zero-reencode compressed video packet remuxing when stream params are compatible.
+func (v *VideoWriter) SetPassthrough(enabled bool) {
+	v.stateMu.Lock()
+	v.passthrough = enabled
+	v.stateMu.Unlock()
+}
+
+// SetVideoStreamParams supplies the compressed video stream codec parameters for passthrough remuxing.
+func (v *VideoWriter) SetVideoStreamParams(params VideoStreamParams) {
+	v.stateMu.Lock()
+	v.videoStreamParams = params.Clone()
+	v.stateMu.Unlock()
+}
+
+// CancelPortableTranscodes aborts any active async portable transcode and skips queued jobs.
+func (v *VideoWriter) CancelPortableTranscodes() {
+	if v == nil || v.portableCancel == nil {
+		return
+	}
+	v.portableCancel()
+}
+
+func (v *VideoWriter) isPassthroughCapable() bool {
+	v.stateMu.RLock()
+	defer v.stateMu.RUnlock()
+	return v.passthrough && v.videoStreamParams.IsValid() && v.videoStreamParams.CanRemuxTo(v.fileType)
+}
+
+func (v *VideoWriter) shouldUsePassthrough() bool {
+	v.stateMu.RLock()
+	defer v.stateMu.RUnlock()
+	return v.passthrough && !v.passthroughFallback && v.videoStreamParams.IsValid() && v.videoStreamParams.CanRemuxTo(v.fileType)
+}
+
+func (v *VideoWriter) canRecoverPassthrough() bool {
+	v.stateMu.RLock()
+	defer v.stateMu.RUnlock()
+	if !v.passthrough || !v.passthroughFallback {
+		return false
+	}
+	if !v.videoStreamParams.IsValid() || !v.videoStreamParams.CanRemuxTo(v.fileType) {
+		return false
+	}
+	return v.passthroughRetryAfter.IsZero() || !time.Now().Before(v.passthroughRetryAfter)
+}
+
+func (v *VideoWriter) setPassthroughFallback(fallback bool, cooldown time.Duration) {
+	v.stateMu.Lock()
+	v.passthroughFallback = fallback
+	if fallback && cooldown > 0 {
+		v.passthroughRetryAfter = time.Now().Add(cooldown)
+	} else {
+		v.passthroughRetryAfter = time.Time{}
+	}
+	v.stateMu.Unlock()
+}
+
+func (v *VideoWriter) clearPacketPreBuffer() {
+	for i := range v.packetPreBuffer {
+		v.packetPreBuffer[i] = VideoPacket{}
+	}
+	v.packetPreBuffer = nil
+}
+
+func (v *VideoWriter) savePreviewAsync(img *Image, t time.Time) {
+	if img == nil {
+		return
+	}
+	saveDir := v.saveDirectory
+	name := v.name
+	v.closeWg.Add(1)
+	go func() {
+		defer v.closeWg.Done()
+		defer img.Cleanup()
+		SavePreview(*img, t, saveDir, name, "", "")
+	}()
+}
+
+func (v *VideoWriter) getVideoStreamParams() VideoStreamParams {
+	v.stateMu.RLock()
+	defer v.stateMu.RUnlock()
+	return v.videoStreamParams.Clone()
+}
+
+func (v *VideoWriter) setLatestPreview(img *Image) {
+	var pendingRef *Image
+	var pendingTime time.Time
+	v.latestPreviewMu.Lock()
+	if v.latestPreviewImg != nil {
+		v.latestPreviewImg.Cleanup()
+	}
+	v.latestPreviewImg = img
+	if v.clipPreviewPending && img != nil {
+		v.clipPreviewPending = false
+		pendingTime = v.clipPreviewTime
+		pendingRef = img.Ref()
+	}
+	v.latestPreviewMu.Unlock()
+	if pendingRef != nil {
+		v.savePreviewAsync(pendingRef, pendingTime)
+	}
+}
+
+func (v *VideoWriter) getLatestPreviewRef() *Image {
+	v.latestPreviewMu.Lock()
+	defer v.latestPreviewMu.Unlock()
+	if v.latestPreviewImg == nil {
+		return nil
+	}
+	return v.latestPreviewImg.Ref()
+}
+
+func (v *VideoWriter) cleanupLatestPreview() {
+	v.latestPreviewMu.Lock()
+	if v.latestPreviewImg != nil {
+		v.latestPreviewImg.Cleanup()
+		v.latestPreviewImg = nil
+	}
+	v.latestPreviewMu.Unlock()
+}
+
 func (v *VideoWriter) checkLastActivityTime(img *ProcessedImage) {
 	if (v.activityType == ActivityImage && img.Original.IsFilled()) ||
 		(v.activityType == ActivityMotion && img.HasMotion()) ||
@@ -211,8 +391,27 @@ func (v *VideoWriter) checkLastActivityTime(img *ProcessedImage) {
 
 // Start runs the processes
 func (v *VideoWriter) Start() {
-	audioSub, _ := pubsubmutex.Subscribe[AudioChunk](&v.pubsub,
-		topicWriterAudio, v.pubsub.GetUniqueSubscriberID(), 512)
+	imgBufSize := v.bufferSeconds * v.outFps
+	if imgBufSize < 0 {
+		imgBufSize = 0
+	}
+	processedImageSub, _ := pubsubmutex.Subscribe[*ProcessedImage](&v.pubsub,
+		topicWriterImages, v.pubsub.GetUniqueSubscriberID(), imgBufSize)
+	v.portableWg.Add(1)
+	go func() {
+		defer v.portableWg.Done()
+		for job := range v.portableJobs {
+			if v.portableCtx.Err() != nil {
+				log.Warnf("Skipping queued portable transcode for %s (%s): cancelled", v.name, job.fullPath)
+				continue
+			}
+			if err := TranscodePortableFileWithContext(v.portableCtx, job.fullPath, job.portablePath, job.codec, job.targetWidth, job.allowHW); err != nil {
+				if !errors.Is(err, context.Canceled) {
+					log.Warnf("Async portable transcode failed (%s -> %s): %v", job.fullPath, job.portablePath, err)
+				}
+			}
+		}
+	}()
 	go func() {
 		v.videoStats.Start()
 		wg := sync.WaitGroup{}
@@ -226,12 +425,6 @@ func (v *VideoWriter) Start() {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			bufferSize := v.bufferSeconds * v.outFps
-			if bufferSize < 0 {
-				bufferSize = 0
-			}
-			processedImageSub, _ := pubsubmutex.Subscribe[*ProcessedImage](&v.pubsub,
-				topicWriterImages, v.pubsub.GetUniqueSubscriberID(), bufferSize)
 			addedFrames := 0
 		InputLoop:
 			for {
@@ -255,10 +448,14 @@ func (v *VideoWriter) Start() {
 					}
 					v.checkLastActivityTime(processedImage)
 
-					// buffer for writing
+					// keep latest decoded image for passthrough thumbnails
 					img := processedImage.Original
-					frameBuffer.AddFrame(img.Ref())
-					addedFrames++
+					if v.shouldUsePassthrough() {
+						v.setLatestPreview(img.Ref())
+					} else {
+						frameBuffer.AddFrame(img.Ref())
+						addedFrames++
+					}
 					processedImage.Cleanup()
 				case <-v.cancel:
 					break InputLoop
@@ -285,7 +482,6 @@ func (v *VideoWriter) Start() {
 				v.addImgBuffer(img.Ref())
 				img.Cleanup()
 			}
-			v.preWriteBuffer.Stop()
 			v.writeBuffer.Close()
 		}()
 
@@ -293,8 +489,8 @@ func (v *VideoWriter) Start() {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			audioCh := audioSub.Ch
-			defer audioSub.Unsubscribe()
+			audioCh := v.audioCh
+			packetCh := v.packetCh
 		WriteFileLoop:
 			for {
 				select {
@@ -303,15 +499,28 @@ func (v *VideoWriter) Start() {
 					v.record = true
 					v.lastActivityTime = time.Now()
 					v.stateMu.Unlock()
-					if v.isStartRecord() {
+					if v.shouldUsePassthrough() {
+						if v.isStartRecord() {
+							v.drainAvailablePackets(packetCh, audioCh)
+							v.drainAvailableAudio(audioCh)
+							v.flushPassthroughPreBuffer()
+						}
+					} else if v.isStartRecord() {
 						v.transferPreBuffer()
 					}
-				case msg, ok := <-audioCh:
+				case chunk, ok := <-audioCh:
 					if !ok {
 						audioCh = nil
 						continue
 					}
-					v.handleAudioChunk(msg.Data)
+					v.handleAudioChunk(chunk)
+				case pkt, ok := <-packetCh:
+					if !ok {
+						packetCh = nil
+						continue
+					}
+					v.drainAvailableAudio(audioCh)
+					v.handleVideoPacket(pkt)
 				case img, ok := <-writeBufferChan:
 					if !ok {
 						if img != nil {
@@ -320,6 +529,12 @@ func (v *VideoWriter) Start() {
 						break WriteFileLoop
 					}
 					if img == nil {
+						continue
+					}
+
+					if v.shouldUsePassthrough() || v.clipIsPassthrough {
+						v.setLatestPreview(img.Ref())
+						img.Cleanup()
 						continue
 					}
 
@@ -347,29 +562,83 @@ func (v *VideoWriter) Start() {
 					}
 				case <-v.secTick.C:
 					if v.isRecordExpired() {
-						v.closeRecord()
-						v.cleanupPreviewImg()
-						v.clearWriteBuffer()
+						if v.clipIsPassthrough || v.canRecoverPassthrough() {
+							// Rotate cleanly on the next keyframe; force rotate if overdue by >5s.
+							v.stateMu.RLock()
+							overdue := !v.startTime.IsZero() && time.Since(v.startTime) > (time.Duration(v.maxSec+5)*time.Second)
+							v.stateMu.RUnlock()
+							if overdue {
+								wasPassthrough := v.clipIsPassthrough
+								v.rotateOnKeyframe = false
+								v.closeRecord()
+								v.cleanupPreviewImg()
+								if !wasPassthrough {
+									v.clearWriteBuffer()
+								}
+							} else {
+								v.rotateOnKeyframe = true
+							}
+						} else {
+							v.closeRecord()
+							v.cleanupPreviewImg()
+							v.clearWriteBuffer()
+						}
 					}
 					if v.isActivityExpired() {
 						v.stateMu.Lock()
 						v.record = false
 						v.lastActivityTime = time.Time{}
 						v.stateMu.Unlock()
+						v.rotateOnKeyframe = false
 						v.closeRecord()
 						v.cleanupPreviewImg()
 						v.clearWriteBuffer()
 					}
 				}
 			}
+			select {
+			case <-v.recordChan:
+				v.stateMu.Lock()
+				v.record = true
+				v.lastActivityTime = time.Now()
+				v.stateMu.Unlock()
+			default:
+			}
+			v.drainAvailablePackets(packetCh, audioCh)
 			v.drainAvailableAudio(audioCh)
+			if v.shouldUsePassthrough() && v.isStartRecord() {
+				v.flushPassthroughPreBuffer()
+			} else if !v.shouldUsePassthrough() && v.isStartRecord() && v.hasPreBuffer() {
+				preImgs := v.preWriteBuffer.GetAll()
+				if len(preImgs) > 0 {
+					previewImg := preImgs[len(preImgs)-1]
+					v.openRecord(*preImgs[0], *previewImg)
+					if v.isRecording() {
+						for _, pImg := range preImgs {
+							if pImg != nil {
+								v.writeRecord(*pImg)
+							}
+						}
+					}
+					for _, pImg := range preImgs {
+						if pImg != nil {
+							pImg.Cleanup()
+						}
+					}
+				}
+			}
 			v.closeRecord()
 			v.cleanupPreviewImg()
+			v.cleanupLatestPreview()
 		}()
 
 		// cleanup
 		wg.Wait()
+		v.preWriteBuffer.Stop()
 		v.closeWg.Wait()
+		close(v.portableJobs)
+		v.portableWg.Wait()
+		v.portableCancel()
 		v.secTick.Stop()
 		v.videoStats.Close()
 		v.pubsub.Close()
@@ -377,17 +646,17 @@ func (v *VideoWriter) Start() {
 	}()
 }
 
-func (v *VideoWriter) drainAvailableAudio(audioCh <-chan pubsubmutex.Message[AudioChunk]) {
+func (v *VideoWriter) drainAvailableAudio(audioCh <-chan AudioChunk) {
 	if audioCh == nil {
 		return
 	}
 	for {
 		select {
-		case msg, ok := <-audioCh:
+		case chunk, ok := <-audioCh:
 			if !ok {
 				return
 			}
-			v.handleAudioChunk(msg.Data)
+			v.handleAudioChunk(chunk)
 		default:
 			return
 		}
@@ -523,14 +792,20 @@ func (v *VideoWriter) flushAudioUpTo(maxPTS time.Duration, trimEnd bool) {
 	}
 }
 
-// Trigger to start recording
+// Trigger starts or extends recording without blocking the caller.
 func (v *VideoWriter) Trigger() {
 	if v.IsDone() {
 		return
 	}
+	v.stateMu.Lock()
+	if v.record {
+		v.lastActivityTime = time.Now()
+	}
+	v.stateMu.Unlock()
 	select {
 	case <-v.cancel:
 	case v.recordChan <- true:
+	default:
 	}
 }
 
@@ -549,8 +824,33 @@ func (v *VideoWriter) SendAudio(chunk AudioChunk) {
 	if v.IsDone() || len(chunk.Data) == 0 {
 		return
 	}
-	pubsubmutex.Publish(&v.pubsub,
-		pubsubmutex.Message[AudioChunk]{Topic: topicWriterAudio, Data: chunk})
+	select {
+	case v.audioCh <- chunk:
+	default:
+	}
+}
+
+// SendVideoPacket sends a compressed VideoPacket for passthrough stream-copy recording.
+func (v *VideoWriter) SendVideoPacket(pkt VideoPacket) {
+	if v.IsDone() || len(pkt.Data) == 0 {
+		return
+	}
+	if pkt.Seq == 0 {
+		pkt.Seq = v.inPktSeq.Add(1)
+	}
+	select {
+	case v.packetCh <- pkt:
+		return
+	default:
+	}
+	timer := time.NewTimer(15 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case v.packetCh <- pkt:
+	case <-v.cancel:
+	case <-v.done:
+	case <-timer.C:
+	}
 }
 
 // Close notified by caller that input stream is done/closed
@@ -633,10 +933,408 @@ func (v *VideoWriter) clearWriteBuffer() {
 	}
 }
 
+func (v *VideoWriter) drainAvailablePackets(packetCh <-chan VideoPacket, audioCh <-chan AudioChunk) {
+	if packetCh == nil {
+		return
+	}
+	for {
+		select {
+		case pkt, ok := <-packetCh:
+			if !ok {
+				return
+			}
+			v.drainAvailableAudio(audioCh)
+			v.handleVideoPacket(pkt)
+		default:
+			return
+		}
+	}
+}
+
+func (v *VideoWriter) prunePacketPreBuffer(latestPTS time.Duration) {
+	if len(v.packetPreBuffer) == 0 {
+		return
+	}
+	keepDur := time.Duration(v.maxPreSec+4) * time.Second
+	if keepDur < 4*time.Second {
+		keepDur = 4 * time.Second
+	}
+	maxPkts := (v.maxPreSec + 6) * 120
+	if maxPkts < 1024 {
+		maxPkts = 1024
+	}
+	cutoff := latestPTS - keepDur
+
+	// Advance pruneIdx only to keyframe boundaries so index 0 stays a keyframe whenever possible.
+	pruneIdx := 0
+	for i := 1; i < len(v.packetPreBuffer); i++ {
+		if !v.packetPreBuffer[i].IsKeyframe {
+			continue
+		}
+		if v.packetPreBuffer[i].PTS <= cutoff || len(v.packetPreBuffer)-i > maxPkts {
+			pruneIdx = i
+		} else {
+			break
+		}
+	}
+	// Hard safety cap if a single GOP exceeds maxPkts*2 without a new keyframe:
+	// never slice past index 0 into orphan P-frames; clear and fall back to encoding until the next keyframe.
+	if len(v.packetPreBuffer)-pruneIdx > maxPkts*2 {
+		log.Warnf("Passthrough pre-buffer for %s exceeded %d packets without a new keyframe; falling back to encoding until next keyframe", v.name, maxPkts*2)
+		v.clearPacketPreBuffer()
+		v.setPassthroughFallback(true, 0)
+		return
+	}
+	if pruneIdx > 0 {
+		rem := len(v.packetPreBuffer) - pruneIdx
+		copy(v.packetPreBuffer, v.packetPreBuffer[pruneIdx:])
+		v.packetPreBuffer = v.packetPreBuffer[:rem]
+	}
+}
+
+func (v *VideoWriter) handleVideoPacket(pkt VideoPacket) {
+	if len(pkt.Data) == 0 || !v.isPassthroughCapable() {
+		return
+	}
+	seqGap := false
+	if pkt.Seq > 0 {
+		if v.hasLastPktSeq && pkt.Seq != v.lastPktSeq+1 {
+			seqGap = true
+		}
+		v.lastPktSeq = pkt.Seq
+		v.hasLastPktSeq = true
+	}
+	if !v.shouldUsePassthrough() {
+		// Recover passthrough once cooldown elapses and a fresh keyframe arrives while idle,
+		// between segments, or when rotating an expired encoded fallback segment.
+		if pkt.IsKeyframe && v.canRecoverPassthrough() {
+			if !v.isRecording() {
+				v.setPassthroughFallback(false, 0)
+				v.passthroughWarnNoKF = false
+				v.waitKeyframeAfterDrop = false
+				v.clearWriteBuffer()
+				for _, img := range v.preWriteBuffer.GetAll() {
+					if img != nil {
+						img.Cleanup()
+					}
+				}
+				v.packetPreBuffer = append(v.packetPreBuffer[:0], pkt)
+				if v.isStartRecord() {
+					v.flushPassthroughPreBuffer()
+				}
+			} else if !v.clipIsPassthrough && (v.rotateOnKeyframe || v.isRecordExpired()) {
+				v.rotateOnKeyframe = false
+				v.closeRecord()
+				v.cleanupPreviewImg()
+				v.clearWriteBuffer()
+				for _, img := range v.preWriteBuffer.GetAll() {
+					if img != nil {
+						img.Cleanup()
+					}
+				}
+				v.setPassthroughFallback(false, 0)
+				v.passthroughWarnNoKF = false
+				v.waitKeyframeAfterDrop = false
+				if v.isStartRecord() {
+					v.openPassthroughRecord(pkt)
+					if v.isRecording() {
+						v.writePassthroughPacket(pkt)
+					}
+				} else {
+					v.packetPreBuffer = append(v.packetPreBuffer[:0], pkt)
+				}
+			}
+		}
+		return
+	}
+	if v.activityType == ActivityImage {
+		v.stateMu.Lock()
+		if v.record {
+			v.lastActivityTime = time.Now()
+		}
+		v.stateMu.Unlock()
+	}
+
+	if seqGap {
+		log.Warnf("Passthrough packet gap detected for %s; resyncing at next keyframe", v.name)
+		if v.isRecording() && v.clipIsPassthrough {
+			v.rotateOnKeyframe = false
+			v.closeRecord()
+			v.cleanupPreviewImg()
+			v.clearPacketPreBuffer()
+			if !pkt.IsKeyframe {
+				v.waitKeyframeAfterDrop = true
+				v.videoStats.AddDropped()
+				return
+			}
+			v.waitKeyframeAfterDrop = false
+			if v.isStartRecord() {
+				v.openPassthroughRecord(pkt)
+				if v.isRecording() {
+					v.writePassthroughPacket(pkt)
+				}
+			}
+			return
+		}
+		v.clearPacketPreBuffer()
+		if !pkt.IsKeyframe {
+			v.waitKeyframeAfterDrop = true
+			v.videoStats.AddDropped()
+			return
+		}
+		v.waitKeyframeAfterDrop = false
+	}
+
+	if v.waitKeyframeAfterDrop {
+		if !pkt.IsKeyframe {
+			v.videoStats.AddDropped()
+			return
+		}
+		v.waitKeyframeAfterDrop = false
+	}
+
+	if v.isRecording() && v.clipIsPassthrough {
+		ptsExpired := v.clipHasPTS && v.maxSec > 0 && (pkt.PTS-v.clipBasePTS) >= time.Duration(v.maxSec)*time.Second
+		if pkt.IsKeyframe && (v.rotateOnKeyframe || ptsExpired || v.isRecordExpired()) {
+			v.rotateOnKeyframe = false
+			v.closeRecord()
+			v.cleanupPreviewImg()
+			if v.isStartRecord() {
+				v.openPassthroughRecord(pkt)
+				if v.isRecording() {
+					v.writePassthroughPacket(pkt)
+				}
+			}
+			return
+		}
+		v.writePassthroughPacket(pkt)
+		return
+	}
+
+	// Not currently recording: maintain GOP-aligned pre-buffer
+	if n := len(v.packetPreBuffer); n > 0 && pkt.PTS+2*time.Second < v.packetPreBuffer[n-1].PTS {
+		v.clearPacketPreBuffer()
+		if !pkt.IsKeyframe {
+			v.setPassthroughFallback(true, 0)
+			return
+		}
+	}
+	if pkt.IsKeyframe {
+		v.passthroughWarnNoKF = false
+	}
+	v.packetPreBuffer = append(v.packetPreBuffer, pkt)
+	v.prunePacketPreBuffer(pkt.PTS)
+
+	if v.isStartRecord() {
+		v.flushPassthroughPreBuffer()
+	}
+}
+
+func (v *VideoWriter) flushPassthroughPreBuffer() {
+	if !v.shouldUsePassthrough() || !v.isStartRecord() {
+		return
+	}
+	if len(v.packetPreBuffer) == 0 {
+		if v.activityType != ActivityImage && !v.passthroughWarnNoKF {
+			v.passthroughWarnNoKF = true
+			log.Warnf("Passthrough pre-buffer for %s is empty on trigger; waiting for next keyframe", v.name)
+		}
+		return
+	}
+	latestPTS := v.packetPreBuffer[len(v.packetPreBuffer)-1].PTS
+	startIdx := -1
+	if v.maxPreSec > 0 {
+		targetPTS := latestPTS - time.Duration(v.maxPreSec)*time.Second
+		for i, p := range v.packetPreBuffer {
+			if p.IsKeyframe {
+				if p.PTS <= targetPTS || startIdx == -1 {
+					startIdx = i
+				}
+				if p.PTS >= targetPTS {
+					break
+				}
+			}
+		}
+	} else {
+		// Start from the latest buffered keyframe so long-GOP streams still capture the triggered event.
+		for i := len(v.packetPreBuffer) - 1; i >= 0; i-- {
+			if v.packetPreBuffer[i].IsKeyframe {
+				startIdx = i
+				break
+			}
+		}
+	}
+	if startIdx < 0 {
+		if !v.passthroughWarnNoKF {
+			v.passthroughWarnNoKF = true
+			log.Warnf("Passthrough pre-buffer for %s has %d packets and 0 keyframes; waiting for next keyframe", v.name, len(v.packetPreBuffer))
+		}
+		return
+	}
+	v.passthroughWarnNoKF = false
+	toWrite := v.packetPreBuffer[startIdx:]
+	v.openPassthroughRecord(toWrite[0])
+	if v.isRecording() {
+		for _, p := range toWrite {
+			v.writePassthroughPacket(p)
+		}
+		v.packetPreBuffer = v.packetPreBuffer[:0]
+	}
+}
+
+func (v *VideoWriter) openPassthroughRecord(firstPkt VideoPacket) {
+	timeNow := time.Now()
+	audFmt := v.getAudioFormat()
+	params := v.getVideoStreamParams()
+	if !params.IsValid() {
+		return
+	}
+
+	v.clipHasPTS = true
+	basePTS := firstPkt.PTS
+	if firstPkt.DTS < basePTS {
+		basePTS = firstPkt.DTS
+	}
+	v.clipBasePTS = basePTS
+	v.clipBaseTime = firstPkt.CreatedTime
+	v.clipLastVideoPTS = firstPkt.PTS
+	v.clipAudioNextSeq = 0
+	v.clipAudioStarted = false
+	v.clipAudioHasEnd = false
+	v.clipAudioStartPTS = v.clipBasePTS
+	if v.hasLastClipAudioEnd {
+		diff := v.clipBasePTS - v.lastClipAudioEndPTS
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff <= 500*time.Millisecond {
+			v.clipAudioStartPTS = v.lastClipAudioEndPTS
+		}
+	}
+	v.clipAudioFormat = audFmt
+	v.clipAudioMismatch = false
+	v.clipIsPassthrough = true
+	v.clipFullPath = ""
+	v.clipPortablePath = ""
+	v.clipNeedAsyncPort = false
+	v.rotateOnKeyframe = false
+
+	// When portableOnly is true (saveFull == false && savePortable == true),
+	// write the stream-copied clip directly to the _Portable filename so HTTP/apps list it with zero transcoding.
+	if v.saveFull {
+		fullPath := GetVideoFilename(timeNow, v.saveDirectory, v.name, v.fileType, false)
+		wFull, err := openAVWriterPassthrough(fullPath, params, audFmt)
+		if err != nil {
+			log.Warnf("Could not open AV passthrough writer full (%s): %v; falling back to encoding", fullPath, err)
+			v.clipIsPassthrough = false
+			v.clearPacketPreBuffer()
+			v.setPassthroughFallback(true, v.passthroughRetryCooldown)
+			return
+		}
+		v.avWriterFull = wFull
+		v.clipFullPath = fullPath
+		if v.savePortable {
+			v.clipPortablePath = GetVideoFilename(timeNow, v.saveDirectory, v.name, v.fileType, true)
+			v.clipNeedAsyncPort = true
+		}
+		v.stateMu.Lock()
+		v.recording = true
+		v.startTime = timeNow
+		v.stateMu.Unlock()
+	} else if v.savePortable {
+		portablePath := GetVideoFilename(timeNow, v.saveDirectory, v.name, v.fileType, true)
+		wPort, err := openAVWriterPassthrough(portablePath, params, audFmt)
+		if err != nil {
+			log.Warnf("Could not open AV passthrough writer portable (%s): %v; falling back to encoding", portablePath, err)
+			v.clipIsPassthrough = false
+			v.clearPacketPreBuffer()
+			v.setPassthroughFallback(true, v.passthroughRetryCooldown)
+			return
+		}
+		v.avWriterPortable = wPort
+		v.clipPortablePath = portablePath
+		v.stateMu.Lock()
+		v.recording = true
+		v.startTime = timeNow
+		v.stateMu.Unlock()
+	}
+
+	if v.isRecording() && v.savePreview {
+		var prev *Image
+		v.latestPreviewMu.Lock()
+		if v.latestPreviewImg != nil {
+			prev = v.latestPreviewImg.Ref()
+			v.clipPreviewPending = false
+		} else {
+			v.clipPreviewPending = true
+			v.clipPreviewTime = timeNow
+		}
+		v.latestPreviewMu.Unlock()
+		if prev != nil {
+			v.savePreviewAsync(prev, timeNow)
+		}
+	}
+}
+
+func (v *VideoWriter) writePassthroughPacket(pkt VideoPacket) {
+	v.videoStats.AddAccepted()
+
+	relPTS := pkt.PTS - v.clipBasePTS
+	if relPTS < 0 {
+		relPTS = 0
+	}
+	relDTS := pkt.DTS - v.clipBasePTS
+	if relDTS < 0 {
+		relDTS = 0
+	}
+	if relPTS < relDTS {
+		relPTS = relDTS
+	}
+	if pkt.PTS > v.clipLastVideoPTS {
+		v.clipLastVideoPTS = pkt.PTS
+	}
+
+	if v.avWriterFull != nil {
+		if err := v.avWriterFull.WriteVideoPacket(pkt, relPTS, relDTS); err != nil {
+			log.Warnf("avWriterFull WriteVideoPacket error (%s): %v", v.name, err)
+		}
+	}
+	if v.avWriterPortable != nil {
+		if err := v.avWriterPortable.WriteVideoPacket(pkt, relPTS, relDTS); err != nil {
+			log.Warnf("avWriterPortable WriteVideoPacket error (%s): %v", v.name, err)
+		}
+	}
+
+	if v.avWriterFull != nil || v.avWriterPortable != nil {
+		pktInterval := pkt.Duration
+		if pktInterval <= 0 {
+			fps := v.outFps
+			if pFPS := v.getVideoStreamParams().FPS(); pFPS > 0 {
+				fps = pFPS
+			}
+			if fps <= 0 {
+				fps = 30
+			}
+			pktInterval = time.Second / time.Duration(fps)
+		}
+		v.flushAudioUpTo(v.clipLastVideoPTS+pktInterval, false)
+	}
+}
+
 func (v *VideoWriter) openRecord(img Image, preview Image) {
 	timeNow := time.Now()
 	audFmt := v.getAudioFormat()
-	useAV := audFmt.IsValid()
+	v.stateMu.RLock()
+	hwEnc := v.hardwareEncode
+	asyncPort := v.asyncPortable
+	v.stateMu.RUnlock()
+	useAsyncPortable := v.saveFull && v.savePortable && asyncPort
+	useAV := audFmt.IsValid() || hwEnc || useAsyncPortable
+	v.clipIsPassthrough = false
+	v.clipFullPath = ""
+	v.clipPortablePath = ""
+	v.clipNeedAsyncPort = false
+	v.rotateOnKeyframe = false
 
 	v.clipHasPTS = img.HasPTS()
 	v.clipBasePTS = img.PTS()
@@ -662,12 +1360,17 @@ func (v *VideoWriter) openRecord(img Image, preview Image) {
 		saveFilenameFull := GetVideoFilename(timeNow, v.saveDirectory, v.name, v.fileType, false)
 		openedAV := false
 		if useAV {
-			wFull, err := openAVWriter(saveFilenameFull, v.codec, img.Width(), img.Height(), v.outFps, audFmt)
+			wFull, err := openAVWriterEx(saveFilenameFull, v.codec, img.Width(), img.Height(), v.outFps, audFmt, hwEnc)
 			if err == nil {
 				v.stateMu.Lock()
 				v.recording = true
 				v.stateMu.Unlock()
 				v.avWriterFull = wFull
+				v.clipFullPath = saveFilenameFull
+				if useAsyncPortable {
+					v.clipPortablePath = GetVideoFilename(timeNow, v.saveDirectory, v.name, v.fileType, true)
+					v.clipNeedAsyncPort = true
+				}
 				openedAV = true
 			} else {
 				log.Warnf("Could not open AV writer full (%s): %v; falling back to video-only gocv writer", saveFilenameFull, err)
@@ -687,12 +1390,12 @@ func (v *VideoWriter) openRecord(img Image, preview Image) {
 			}
 		}
 	}
-	if v.savePortable {
+	if v.savePortable && !v.clipNeedAsyncPort {
 		scaledImage := img.ScaleToWidth(v.PortableWidth)
 		saveFilenamePortable := GetVideoFilename(timeNow, v.saveDirectory, v.name, v.fileType, true)
 		openedAV := false
 		if useAV {
-			wPortable, err := openAVWriter(saveFilenamePortable, v.codec, scaledImage.Width(), scaledImage.Height(), v.outFps, audFmt)
+			wPortable, err := openAVWriterEx(saveFilenamePortable, v.codec, scaledImage.Width(), scaledImage.Height(), v.outFps, audFmt, hwEnc)
 			if err == nil {
 				v.stateMu.Lock()
 				v.recording = true
@@ -723,14 +1426,23 @@ func (v *VideoWriter) openRecord(img Image, preview Image) {
 		v.startTime = timeNow
 		v.stateMu.Unlock()
 		if v.savePreview {
-			SavePreview(preview, timeNow, v.saveDirectory, v.name, "", "")
+			v.savePreviewAsync(preview.Ref(), timeNow)
 		}
 	}
 }
 
 func (v *VideoWriter) closeRecord() {
 	if v.avWriterFull != nil || v.avWriterPortable != nil {
-		frameInterval := time.Second / time.Duration(v.outFps)
+		fps := v.outFps
+		if v.clipIsPassthrough {
+			if pFPS := v.getVideoStreamParams().FPS(); pFPS > 0 {
+				fps = pFPS
+			}
+		}
+		if fps <= 0 {
+			fps = 30
+		}
+		frameInterval := time.Second / time.Duration(fps)
 		v.flushAudioUpTo(v.clipLastVideoPTS+frameInterval, true)
 		if v.clipAudioHasEnd {
 			v.lastClipAudioEndPTS = v.clipAudioLastEndPTS
@@ -742,18 +1454,49 @@ func (v *VideoWriter) closeRecord() {
 		wPortable := v.avWriterPortable
 		v.avWriterFull = nil
 		v.avWriterPortable = nil
+		fullPath := v.clipFullPath
+		portablePath := v.clipPortablePath
+		needAsyncPort := v.clipNeedAsyncPort
+		v.clipFullPath = ""
+		v.clipPortablePath = ""
+		v.clipNeedAsyncPort = false
+		v.clipIsPassthrough = false
+		v.latestPreviewMu.Lock()
+		v.clipPreviewPending = false
+		v.latestPreviewMu.Unlock()
+		v.stateMu.RLock()
+		hwEnc := v.hardwareEncode
+		v.stateMu.RUnlock()
+		codec := v.codec
+		portableWidth := v.PortableWidth
 		name := v.name
 		v.closeWg.Add(1)
 		go func() {
 			defer v.closeWg.Done()
+			fullClosedOK := true
 			if wFull != nil {
 				if err := wFull.Close(); err != nil {
+					fullClosedOK = false
 					log.Warnf("avWriterFull Close error (%s): %v", name, err)
 				}
 			}
 			if wPortable != nil {
 				if err := wPortable.Close(); err != nil {
 					log.Warnf("avWriterPortable Close error (%s): %v", name, err)
+				}
+			}
+			if needAsyncPort && fullClosedOK && fullPath != "" && portablePath != "" {
+				job := portableTranscodeJob{
+					fullPath:     fullPath,
+					portablePath: portablePath,
+					codec:        codec,
+					targetWidth:  portableWidth,
+					allowHW:      hwEnc,
+				}
+				select {
+				case v.portableJobs <- job:
+				default:
+					log.Warnf("Portable transcode queue full for %s; skipping portable transcode for %s", name, job.fullPath)
 				}
 			}
 		}()

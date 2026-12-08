@@ -98,4 +98,57 @@ static inline int av_pick_encoder_sample_rate(const AVCodecContext *ctx,
 #endif
 }
 
+// Helper compatible with FFmpeg 5.1, 6, 7, and 8 for picking a software pixel format supported by a video encoder.
+static inline enum AVPixelFormat av_pick_encoder_pix_fmt(const AVCodecContext *ctx,
+                                                         const AVCodec *codec,
+                                                         enum AVPixelFormat preferred,
+                                                         enum AVPixelFormat fallback) {
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(61, 13, 100)
+    const enum AVPixelFormat *fmts = NULL;
+    int num_fmts = 0;
+    if (avcodec_get_supported_config(ctx, codec, AV_CODEC_CONFIG_PIX_FORMAT, 0,
+                                     (const void **)&fmts, &num_fmts) >= 0 &&
+        fmts != NULL && num_fmts > 0) {
+        for (int i = 0; i < num_fmts; i++) {
+            if (fmts[i] == preferred) {
+                return preferred;
+            }
+        }
+        for (int i = 0; i < num_fmts; i++) {
+            if (fmts[i] == fallback) {
+                return fallback;
+            }
+        }
+        for (int i = 0; i < num_fmts; i++) {
+            if (fmts[i] == AV_PIX_FMT_YUV420P || fmts[i] == AV_PIX_FMT_NV12 || fmts[i] == AV_PIX_FMT_YUVJ420P) {
+                return fmts[i];
+            }
+        }
+        return AV_PIX_FMT_NONE;
+    }
+    return preferred;
+#else
+    (void)ctx;
+    if (codec->pix_fmts != NULL) {
+        for (const enum AVPixelFormat *p = codec->pix_fmts; *p != AV_PIX_FMT_NONE; p++) {
+            if (*p == preferred) {
+                return preferred;
+            }
+        }
+        for (const enum AVPixelFormat *p = codec->pix_fmts; *p != AV_PIX_FMT_NONE; p++) {
+            if (*p == fallback) {
+                return fallback;
+            }
+        }
+        for (const enum AVPixelFormat *p = codec->pix_fmts; *p != AV_PIX_FMT_NONE; p++) {
+            if (*p == AV_PIX_FMT_YUV420P || *p == AV_PIX_FMT_NV12 || *p == AV_PIX_FMT_YUVJ420P) {
+                return *p;
+            }
+        }
+        return AV_PIX_FMT_NONE;
+    }
+    return preferred;
+#endif
+}
+
 #endif // GO_VIDEOSOURCE_AV_COMPAT_H

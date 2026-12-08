@@ -23,10 +23,15 @@ type IPCamSource struct {
 	consecutiveFailures int
 	maxFailureTolerance int
 
-	audioEnabled bool
-	hasAudio     bool
-	audioFormat  AudioFormat
-	audioHandler func(AudioChunk)
+	audioEnabled       bool
+	hasAudio           bool
+	audioFormat        AudioFormat
+	audioHandler       func(AudioChunk)
+	passthroughEnabled bool
+	hasVideoPackets    bool
+	videoParams        VideoStreamParams
+	packetHandler      func(VideoPacket)
+	maxDecodeFps       int
 
 	av          *avReader
 	demuxStop   chan struct{}
@@ -103,6 +108,51 @@ func (i *IPCamSource) SetAudioHandler(handler func(AudioChunk)) {
 	i.audioHandler = handler
 }
 
+// SetPacketPassthroughEnabled enables or disables emitting compressed video packets for stream-copy recording.
+func (i *IPCamSource) SetPacketPassthroughEnabled(enabled bool) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.passthroughEnabled = enabled
+}
+
+// IsPacketPassthroughEnabled reports whether compressed video packet passthrough is requested.
+func (i *IPCamSource) IsPacketPassthroughEnabled() bool {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.passthroughEnabled
+}
+
+// HasVideoPackets reports whether the connected camera stream emits compressed video packets.
+func (i *IPCamSource) HasVideoPackets() bool {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.hasVideoPackets
+}
+
+// VideoStreamParams returns the compressed video stream codec parameters when available.
+func (i *IPCamSource) VideoStreamParams() VideoStreamParams {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.videoParams.Clone()
+}
+
+// SetVideoPacketHandler registers a callback invoked for each compressed VideoPacket.
+func (i *IPCamSource) SetVideoPacketHandler(handler func(VideoPacket)) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.packetHandler = handler
+}
+
+// SetMaxDecodeFps throttles YUV-to-BGR decode conversion while still emitting all compressed packets and audio.
+func (i *IPCamSource) SetMaxDecodeFps(fps int) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if fps < 0 {
+		fps = 0
+	}
+	i.maxDecodeFps = fps
+}
+
 // Initialize implements interface
 func (i *IPCamSource) Initialize() (ok bool) {
 	i.mu.Lock()
@@ -121,13 +171,15 @@ func (i *IPCamSource) Initialize() (ok bool) {
 	captureOpts := i.captureOptions
 	url := i.url
 	audioEnabled := i.audioEnabled
+	passthroughEnabled := i.passthroughEnabled
+	maxDecodeFps := i.maxDecodeFps
 	maxTol := i.maxFailureTolerance
 	if maxTol <= 0 {
 		maxTol = 10
 	}
 	i.mu.Unlock()
 
-	if audioEnabled {
+	if audioEnabled || passthroughEnabled {
 		effectiveOpts := captureOpts
 		if effectiveOpts == "" {
 			ffmpegCaptureMu.Lock()
@@ -136,19 +188,23 @@ func (i *IPCamSource) Initialize() (ok bool) {
 			}
 			ffmpegCaptureMu.Unlock()
 		}
-		reader, err := openAVReader(url, effectiveOpts, timeoutMs, true)
+		reader, err := openAVReaderEx(url, effectiveOpts, timeoutMs, audioEnabled, passthroughEnabled, maxDecodeFps)
 		i.mu.Lock()
 		defer i.mu.Unlock()
 		if err != nil {
 			i.status = Disconnected
 			i.hasAudio = false
 			i.audioFormat = AudioFormat{}
+			i.hasVideoPackets = false
+			i.videoParams = VideoStreamParams{}
 			log.Warnf("Could not open AV capture url %s: %v", url, err)
 			return
 		}
 		i.av = reader
 		i.hasAudio = reader.HasAudio()
 		i.audioFormat = reader.AudioFormat()
+		i.videoParams = reader.VideoStreamParams()
+		i.hasVideoPackets = passthroughEnabled && i.videoParams.IsValid()
 		i.consecutiveFailures = 0
 		i.status = Connected
 
@@ -233,8 +289,16 @@ func (i *IPCamSource) runAVDemux(reader *avReader, maxTol int, stopCh <-chan str
 			return
 		default:
 		}
-		evType, img, chunk := reader.ReadEvent()
+		evType, img, chunk, pkt := reader.ReadEvent()
 		switch evType {
+		case avEventVideoPacket:
+			failures = 0
+			i.mu.Lock()
+			handler := i.packetHandler
+			i.mu.Unlock()
+			if handler != nil {
+				handler(pkt)
+			}
 		case avEventVideo:
 			failures = 0
 			if img.IsFilled() {
@@ -290,6 +354,8 @@ func (i *IPCamSource) Cleanup() {
 	}
 	i.hasAudio = false
 	i.audioFormat = AudioFormat{}
+	i.hasVideoPackets = false
+	i.videoParams = VideoStreamParams{}
 	i.status = Disconnected
 	i.mu.Unlock()
 
@@ -325,6 +391,7 @@ func (i *IPCamSource) ReadImage() (done bool, image Image) {
 	if i.av != nil {
 		stopCh := i.demuxStop
 		notifyCh := i.frameNotify
+		maxDecodeFps := i.maxDecodeFps
 		i.mu.Unlock()
 
 		popLatest := func() (eof bool, img Image, ok bool) {
@@ -350,7 +417,8 @@ func (i *IPCamSource) ReadImage() (done bool, image Image) {
 			return eof, img
 		}
 
-		timer := time.NewTimer(250 * time.Millisecond)
+		waitTimeout := avReadWaitTimeout(maxDecodeFps)
+		timer := time.NewTimer(waitTimeout)
 		defer timer.Stop()
 
 		select {
@@ -388,4 +456,18 @@ func (i *IPCamSource) ReadImage() (done bool, image Image) {
 	i.consecutiveFailures = 0
 	image = *NewImage(mat)
 	return
+}
+
+func avReadWaitTimeout(maxDecodeFps int) time.Duration {
+	waitTimeout := 250 * time.Millisecond
+	if maxDecodeFps > 0 {
+		interval := time.Second / time.Duration(maxDecodeFps)
+		if candidate := interval + 250*time.Millisecond; candidate > waitTimeout {
+			waitTimeout = candidate
+		}
+		if waitTimeout > 1500*time.Millisecond {
+			waitTimeout = 1500 * time.Millisecond
+		}
+	}
+	return waitTimeout
 }

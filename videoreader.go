@@ -11,16 +11,22 @@ import (
 )
 
 const topicReaderAudio = "topic-reader-audio"
+const topicReaderVideoPackets = "topic-reader-video-packets"
 
 // VideoReader reads a VideoSource
 type VideoReader struct {
 	videoSource   VideoSource
 	sourceStats   VideoStats
 	outputStats   VideoStats
-	audioPubsub   pubsubmutex.PubSub
-	audioMu       sync.RWMutex
-	hasAudio      bool
-	audioFormat   AudioFormat
+	audioPubsub      pubsubmutex.PubSub
+	audioMu          sync.RWMutex
+	hasAudio         bool
+	audioFormat      AudioFormat
+	packetPubsub     pubsubmutex.PubSub
+	packetMu         sync.RWMutex
+	hasVideoPackets  bool
+	videoParams      VideoStreamParams
+	maxDecodeFps     int
 	done          chan bool
 	cancel        chan bool
 	cancelOnce    sync.Once
@@ -41,6 +47,7 @@ func NewVideoReader(videoSource VideoSource, maxSourceFps int, maxOutputFps int)
 		sourceStats:   *NewVideoStats(),
 		outputStats:   *NewVideoStats(),
 		audioPubsub:   *pubsubmutex.NewPubSub(),
+		packetPubsub:  *pubsubmutex.NewPubSub(),
 		done:          make(chan bool),
 		cancel:        make(chan bool),
 		MaxSourceFps:  maxSourceFps,
@@ -50,6 +57,7 @@ func NewVideoReader(videoSource VideoSource, maxSourceFps int, maxOutputFps int)
 		DropTimeoutMs: 250,
 	}
 	pubsubmutex.RegisterTopic[AudioChunk](&v.audioPubsub, topicReaderAudio, pubsubmutex.TopicConfig{AllowDropping: true})
+	pubsubmutex.RegisterTopic[VideoPacket](&v.packetPubsub, topicReaderVideoPackets, pubsubmutex.TopicConfig{AllowDropping: true})
 	return v
 }
 
@@ -94,15 +102,64 @@ func (v *VideoReader) SubscribeAudio(bufferSize int) (result *pubsubmutex.Subscr
 	return
 }
 
-func (v *VideoReader) getTickMs(fps int) time.Duration {
-	tickMs := 5
+// SetPacketPassthroughEnabled enables or disables compressed video packet emission on the underlying source.
+func (v *VideoReader) SetPacketPassthroughEnabled(enabled bool) {
+	if pktSrc, ok := v.videoSource.(PacketVideoSource); ok {
+		pktSrc.SetPacketPassthroughEnabled(enabled)
+	}
+}
+
+// SetMaxDecodeFps throttles YUV-to-BGR decode conversion on the underlying source while preserving full packet rate.
+func (v *VideoReader) SetMaxDecodeFps(fps int) {
+	if fps < 0 {
+		fps = 0
+	}
+	v.packetMu.Lock()
+	v.maxDecodeFps = fps
+	v.packetMu.Unlock()
+	if decSrc, ok := v.videoSource.(DecodeThrottleSource); ok {
+		decSrc.SetMaxDecodeFps(fps)
+	}
+}
+
+// HasVideoPackets reports whether the initialized source emits compressed video packets.
+func (v *VideoReader) HasVideoPackets() bool {
+	v.packetMu.RLock()
+	defer v.packetMu.RUnlock()
+	return v.hasVideoPackets
+}
+
+// VideoStreamParams returns the compressed video stream codec parameters when HasVideoPackets is true.
+func (v *VideoReader) VideoStreamParams() VideoStreamParams {
+	v.packetMu.RLock()
+	defer v.packetMu.RUnlock()
+	return v.videoParams.Clone()
+}
+
+// SubscribeVideoPackets subscribes to compressed VideoPackets emitted by the source.
+func (v *VideoReader) SubscribeVideoPackets(bufferSize int) (result *pubsubmutex.Subscriber[VideoPacket]) {
+	if bufferSize <= 0 {
+		bufferSize = 512
+	}
+	r, err := pubsubmutex.Subscribe[VideoPacket](&v.packetPubsub, topicReaderVideoPackets, v.packetPubsub.GetUniqueSubscriberID(), bufferSize)
+	if err == nil && r != nil {
+		result = r
+	}
+	return
+}
+
+func (v *VideoReader) getTickDuration(fps int) time.Duration {
+	tick := 5 * time.Millisecond
 	if fps > 0 {
-		tickMs = 1000 / fps
+		tick = time.Second / time.Duration(fps)
 		if v.Speed != 0.0 && v.Speed != 1.0 {
-			tickMs = int(float64(tickMs) / v.Speed)
+			tick = time.Duration(float64(tick) / v.Speed)
+		}
+		if tick < time.Millisecond {
+			tick = time.Millisecond
 		}
 	}
-	return time.Duration(tickMs)
+	return tick
 }
 
 // Start runs the processes
@@ -117,15 +174,39 @@ func (v *VideoReader) Start() <-chan Image {
 				})
 			})
 		}
+		if pktSrc, ok := v.videoSource.(PacketVideoSource); ok {
+			pktSrc.SetVideoPacketHandler(func(pkt VideoPacket) {
+				pubsubmutex.Publish(&v.packetPubsub, pubsubmutex.Message[VideoPacket]{
+					Topic: topicReaderVideoPackets,
+					Data:  pkt,
+				})
+			})
+		}
 		if !v.videoSource.Initialize() {
 			log.Warnln("VideoReader could not initialize", v.videoSource.GetName())
-		} else if avSrc, ok := v.videoSource.(AudioVideoSource); ok {
-			v.audioMu.Lock()
-			v.hasAudio = avSrc.HasAudio()
-			v.audioFormat = avSrc.AudioFormat()
-			v.audioMu.Unlock()
+		} else {
+			if avSrc, ok := v.videoSource.(AudioVideoSource); ok {
+				v.audioMu.Lock()
+				v.hasAudio = avSrc.HasAudio()
+				v.audioFormat = avSrc.AudioFormat()
+				v.audioMu.Unlock()
+			}
+			if pktSrc, ok := v.videoSource.(PacketVideoSource); ok {
+				v.packetMu.Lock()
+				v.hasVideoPackets = pktSrc.HasVideoPackets()
+				v.videoParams = pktSrc.VideoStreamParams()
+				v.packetMu.Unlock()
+			}
 		}
 		inFps := v.MaxSourceFps
+		readFps := inFps
+		v.packetMu.RLock()
+		decFps := v.maxDecodeFps
+		v.packetMu.RUnlock()
+		if fs, ok := v.videoSource.(*FileSource); ok && (fs.IsAudioEnabled() || fs.IsPacketPassthroughEnabled()) && decFps > 0 && decFps < readFps {
+			// FileSource decodes at maxDecodeFps in media time; pace reads to match so replay runs at 1x speed.
+			readFps = decFps
+		}
 		outFps := v.MaxOutputFps
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -139,7 +220,7 @@ func (v *VideoReader) Start() <-chan Image {
 
 		go func() {
 			v.sourceStats.Start()
-			tick := time.NewTicker(v.getTickMs(inFps) * time.Millisecond)
+			tick := time.NewTicker(v.getTickDuration(readFps))
 			addedFrames := 0
 			cancelled := false
 		SourceLoop:
@@ -205,6 +286,11 @@ func (v *VideoReader) Start() <-chan Image {
 		v.audioFormat = AudioFormat{}
 		v.audioMu.Unlock()
 		v.audioPubsub.Close()
+		v.packetMu.Lock()
+		v.hasVideoPackets = false
+		v.videoParams = VideoStreamParams{}
+		v.packetMu.Unlock()
+		v.packetPubsub.Close()
 		v.outputStats.Close()
 		v.sourceStats.Close()
 		close(images)
